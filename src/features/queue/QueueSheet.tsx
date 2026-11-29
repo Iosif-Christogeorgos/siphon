@@ -1,7 +1,9 @@
 import {
+  ArrowDownToLine,
   AudioLines,
   Check,
   CircleAlert,
+  FileX,
   FolderOpen,
   HardDrive,
   ImageOff,
@@ -14,6 +16,7 @@ import {
   Scissors,
   Square,
   Trash2,
+  Unplug,
   X,
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
@@ -22,15 +25,16 @@ import { Button } from "@/components/ui/button";
 import { Sheet } from "@/components/ui/sheet";
 import { Hint } from "@/components/ui/tooltip";
 import { formatBytes, formatDuration, formatEta, formatSpan, formatSpeed, formatStreamSpeed } from "@/lib/format";
-import { ipc, isFileKey } from "@/lib/ipc";
+import { isFileKey } from "@/lib/ipc";
 import { spring } from "@/lib/motion";
+import { openDownloaded, useFilePresence } from "@/lib/presence";
 import { formatPercent, isBusy, isLive, STAGE_LABELS } from "@/lib/stages";
 import { formatShortTimecode, formatTimecode } from "@/lib/time";
 import { cn } from "@/lib/utils";
-import { type Download, useDownloads } from "@/stores/downloads";
+import { canDownloadAgain, type Download, useDownloads } from "@/stores/downloads";
 import { signInSuggested } from "@/stores/signIn";
 import { useUi } from "@/stores/ui";
-import type { Stage } from "@/types";
+import type { FilePresence, Stage } from "@/types";
 
 /** Where each status sits in the list: what is happening now on top, history below. */
 const STATUS_ORDER: Record<Download["status"], number> = { running: 0, queued: 1, paused: 2, failed: 3, finished: 4 };
@@ -59,6 +63,14 @@ export function QueueSheet() {
     })
     .map((entry) => entry.download);
   const hasFinished = downloads.some((download) => download.status === "finished");
+  // Whether each finished file is still there, asked whenever the panel opens or Siphon comes back to the front.
+  const paths = downloads.flatMap((download) => (download.status === "finished" && download.path ? [download.path] : []));
+  const presence = useFilePresence(paths, { enabled: open, focus: true });
+  const where = new Map(paths.map((path, index) => [path, presence.data?.[index]]));
+  // An answer from before a download finished says nothing about its file: downloaded
+  // again under the name it had, it would flash as missing until the next answer.
+  const presenceOf = (download: Download) =>
+    download.path && presence.dataUpdatedAt >= (download.finishedAt ?? 0) ? where.get(download.path) : undefined;
   const paused = downloads.filter((download) => download.status === "paused").length;
 
   return (
@@ -74,7 +86,8 @@ export function QueueSheet() {
             <AnimatePresence initial={false}>
               {downloads.map((download) => (
                 <motion.li
-                  key={download.id}
+                  // A download made again keeps the row it took over, which moves to where it now belongs.
+                  key={download.row ?? download.id}
                   layout
                   initial={{ opacity: 0, height: 0 }}
                   animate={{ opacity: 1, height: "auto" }}
@@ -82,7 +95,7 @@ export function QueueSheet() {
                   transition={spring}
                   className="overflow-hidden"
                 >
-                  <QueueItem download={download} />
+                  <QueueItem download={download} presence={presenceOf(download)} />
                 </motion.li>
               ))}
             </AnimatePresence>
@@ -107,9 +120,14 @@ export function QueueSheet() {
   );
 }
 
-function QueueItem({ download }: { download: Download }) {
-  const { pause, resume, remove, stop } = useDownloads.getState();
+/** A finished download's file that isn't where Siphon saved it: gone, or on a drive that isn't connected. */
+type Missing = Exclude<FilePresence, { state: "here" }>;
+
+function QueueItem({ download, presence }: { download: Download; presence: FilePresence | undefined }) {
+  const { again, pause, resume, remove, stop } = useDownloads.getState();
   const { status, progress } = download;
+  // Until the files have been checked, a finished one is taken as there.
+  const missing: Missing | null = status === "finished" && presence && presence.state !== "here" ? presence : null;
   const active = status === "queued" || status === "running";
   const text = useRef<HTMLDivElement>(null);
   // A recording has no Pause: on air it has Stop, which keeps what it recorded.
@@ -126,30 +144,51 @@ function QueueItem({ download }: { download: Download }) {
             alt=""
             draggable={false}
             referrerPolicy="no-referrer"
-            className="size-full object-cover"
+            className={cn("size-full object-cover transition-[filter,opacity] duration-500", missing && "opacity-35 grayscale")}
           />
         ) : (
-          <div className="grid size-full place-items-center text-subtle-foreground">
-            {/* A file on this PC without a picture is a sound file. */}
-            {isFileKey(download.url) ? <AudioLines className="size-3.5" /> : <ImageOff className="size-3.5" />}
+          !missing && (
+            <div className="grid size-full place-items-center text-subtle-foreground">
+              {/* A file on this PC without a picture is a sound file. */}
+              {isFileKey(download.url) ? <AudioLines className="size-3.5" /> : <ImageOff className="size-3.5" />}
+            </div>
+          )
+        )}
+        {missing && (
+          // On a soft disc, so the mark reads over a bright picture as over a dark one.
+          <div className="absolute inset-0 grid place-items-center">
+            <span className="grid size-5 place-items-center rounded-full bg-sheet/85 text-muted-foreground shadow-xs">
+              <MissingIcon missing={missing} className="size-3" />
+            </span>
           </div>
         )}
       </div>
 
       <Hint
         // The whole title and status, but only when the row had to leave some of it out.
+        // A file name or folder with no spaces breaks anywhere rather than running out of the box.
         label={
           <>
-            <span className="block font-medium">{download.title}</span>
-            <span className="block text-muted-foreground">{fullStatus(download)}</span>
+            <span className="block font-medium wrap-anywhere">{download.title}</span>
+            <span className="block text-muted-foreground wrap-anywhere">
+              {missing ? whyMissing(missing, download.path) : fullStatus(download)}
+            </span>
           </>
         }
         className="max-w-72"
         side="bottom"
-        when={() => isCutOff(text.current)}
+        // A missing file always says why; other rows only when they had to leave something out.
+        when={() => missing !== null || isCutOff(text.current)}
       >
         <div ref={text} className="min-w-0 flex-1">
-          <p className="line-clamp-2 text-[13px] leading-snug font-medium wrap-break-word">{download.title}</p>
+          <p
+            className={cn(
+              "line-clamp-2 text-[13px] leading-snug font-medium wrap-break-word transition-colors duration-500",
+              missing && "text-muted-foreground",
+            )}
+          >
+            {download.title}
+          </p>
           {status === "failed" ? (
             // An error needs room to be read.
             <p className="mt-0.5 line-clamp-3 text-xs text-destructive">
@@ -159,8 +198,13 @@ function QueueItem({ download }: { download: Download }) {
           ) : (
             // One line of pieces, most important first: a piece that doesn't fit wraps
             // onto the hidden second line, so it is left out whole instead of cut in half.
-            <p className="mt-0.5 flex h-4 flex-wrap content-start items-center overflow-hidden text-xs leading-4 text-muted-foreground tabular-nums">
-              {statusPieces(download).map((piece, index) => (
+            <p
+              className={cn(
+                "mt-0.5 flex h-4 flex-wrap content-start items-center overflow-hidden text-xs leading-4 tabular-nums",
+                missing ? "text-subtle-foreground" : "text-muted-foreground",
+              )}
+            >
+              {statusPieces(download, missing).map((piece, index) => (
                 <span key={piece.key} className="flex max-w-full items-center gap-1 whitespace-nowrap [&_svg]:size-3 [&_svg]:shrink-0">
                   {index > 0 && <span aria-hidden className="ml-1 text-subtle-foreground">·</span>}
                   {piece.node}
@@ -205,15 +249,20 @@ function QueueItem({ download }: { download: Download }) {
           </Action>
         )}
         {status === "failed" && <FailedAction download={download} />}
-        {status === "finished" && download.path && (
+        {status === "finished" && download.path && !missing && (
           <>
-            <Action label="Open" onClick={() => void ipc.openFile(download.path as string)}>
+            <Action label="Open" onClick={() => openDownloaded(download.path as string)}>
               <Play />
             </Action>
-            <Action label="Show in folder" onClick={() => void ipc.revealFile(download.path as string)}>
+            <Action label="Show in folder" onClick={() => openDownloaded(download.path as string, "reveal")}>
               <FolderOpen />
             </Action>
           </>
+        )}
+        {missing && canDownloadAgain(download) && (
+          <Action label="Download again" onClick={() => again(download.id)}>
+            <ArrowDownToLine />
+          </Action>
         )}
         {/* Neither on air (Stop keeps it) nor being finished: cancelling either would throw a recording away. */}
         {!onAir && !finishing && (
@@ -340,8 +389,31 @@ function recordingPieces(download: Download): ({ key: string; node: ReactNode } 
   ];
 }
 
+function MissingIcon({ missing, className }: { missing: Missing; className?: string }) {
+  return missing.state === "unreachable" ? <Unplug className={className} /> : <FileX className={className} />;
+}
+
+/** A missing file's status, in a few words. */
+function missingLabel(missing: Missing): string {
+  if (missing.state === "gone") return "File missing";
+  return missing.network ? "Network folder not reachable" : `Drive ${missing.place} not connected`;
+}
+
+/** Why a file is missing, and whether it can come back, for the row's hint. */
+function whyMissing(missing: Missing, path: string | null): string {
+  if (missing.state === "unreachable") {
+    return missing.network
+      ? `Siphon can't reach ${missing.place}. Once it can, the file is found again.`
+      : `Drive ${missing.place} isn't connected. Connect it and the file is found again.`;
+  }
+  const folder = path?.slice(0, Math.max(path.lastIndexOf("\\"), path.lastIndexOf("/")));
+  return folder
+    ? `It's no longer in ${folder}. It may have been moved or deleted.`
+    : "It's no longer where Siphon saved it. It may have been moved or deleted.";
+}
+
 /** The status line's pieces, most important first: the ones at the end go first when the row is narrow. */
-function statusPieces(download: Download): { key: string; node: ReactNode }[] {
+function statusPieces(download: Download, missing: Missing | null): { key: string; node: ReactNode }[] {
   const { status, progress, trim } = download;
   const clip = trim && {
     key: "clip",
@@ -352,6 +424,18 @@ function statusPieces(download: Download): { key: string; node: ReactNode }[] {
       </>
     ),
   };
+  if (missing) {
+    const label = {
+      key: "missing",
+      node: (
+        <>
+          <MissingIcon missing={missing} />
+          {missingLabel(missing)}
+        </>
+      ),
+    };
+    return clip ? [label, clip] : [label];
+  }
   const pieces: ({ key: string; node: ReactNode } | "" | false | null | undefined)[] =
     status === "finished"
       ? [

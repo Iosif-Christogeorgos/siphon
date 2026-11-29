@@ -19,6 +19,16 @@ export type ErrorKind =
   | "too_long"
   | "internal";
 
+/**
+ * Where a downloaded file stands (`presence::Presence`): still where Siphon
+ * saved it, moved or deleted, or on a drive (`E:`) or network folder
+ * (`\\nas\media`) that can't be reached, where it may be once that is back.
+ */
+export type FilePresence =
+  | { state: "here" }
+  | { state: "gone" }
+  | { state: "unreachable"; place: string; network: boolean };
+
 export interface AppError {
   kind: ErrorKind;
   /** Plain-language explanation, safe to show as-is. */

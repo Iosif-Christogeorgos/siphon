@@ -12,6 +12,7 @@ mod ffmpeg;
 mod local;
 mod log;
 mod plan;
+mod presence;
 mod preview;
 mod process;
 mod sessions;
@@ -176,7 +177,7 @@ fn main() {
             commands::set_settings,
             commands::open_file,
             commands::reveal_file,
-            commands::files_present,
+            commands::file_presence,
             commands::notify,
             commands::sign_in_browsers,
             commands::sign_in,

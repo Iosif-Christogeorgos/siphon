@@ -12,8 +12,8 @@ import { ErrorCard } from "@/components/ErrorCard";
 import { Button } from "@/components/ui/button";
 import { Hint } from "@/components/ui/tooltip";
 import { formatBytes, formatDuration, formatEta, formatSpan, formatSpeed, formatStreamSpeed } from "@/lib/format";
-import { ipc } from "@/lib/ipc";
 import { riseIn, spring } from "@/lib/motion";
+import { openDownloaded } from "@/lib/presence";
 import { isBusy, isLive, STAGE_LABELS } from "@/lib/stages";
 import { useNow } from "@/lib/time";
 import { cn } from "@/lib/utils";
@@ -453,11 +453,11 @@ function Finished({ path, size, count, done }: { path: string; size: number | nu
 
         {size != null && <span className="ml-2 text-[13px] font-normal text-muted-foreground">{formatBytes(size)}</span>}
       </div>
-      <Button variant="ghost" size="sm" onClick={() => void ipc.revealFile(path)}>
+      <Button variant="ghost" size="sm" onClick={() => openDownloaded(path, "reveal")}>
         <FolderOpen /> Show in folder
       </Button>
       {count === 1 && (
-        <Button size="sm" onClick={() => void ipc.openFile(path)}>
+        <Button size="sm" onClick={() => openDownloaded(path)}>
           <Play className="fill-current" /> Open
         </Button>
       )}

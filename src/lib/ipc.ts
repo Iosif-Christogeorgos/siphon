@@ -7,6 +7,7 @@ import type {
   Choices,
   DownloadEvent,
   DownloadRequest,
+  FilePresence,
   Intake,
   Measure,
   Media,
@@ -116,8 +117,8 @@ export const ipc = {
   setSettings: (settings: Settings) => invoke<SettingsView>("set_settings", { settings }),
   openFile: (path: string) => invoke<void>("open_file", { path }),
   revealFile: (path: string) => invoke<void>("reveal_file", { path }),
-  /** Which of these downloaded files are still there, in the same order. */
-  filesPresent: (paths: string[]) => invoke<boolean[]>("files_present", { paths }),
+  /** Where each of these downloaded files stands, in the same order. */
+  filePresence: (paths: string[]) => invoke<FilePresence[]>("file_presence", { paths }),
   /** A Windows notification, shown only while Siphon isn't the active window. */
   notify: (title: string, body: string) => invoke<void>("notify", { title, body }),
   /** Browsers on this computer a sign-in can be taken from. */

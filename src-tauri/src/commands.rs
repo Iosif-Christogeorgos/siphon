@@ -22,6 +22,7 @@ use crate::local::{self, Grants, Intake};
 use crate::plan::explain::{self, PlanSummary};
 use crate::plan::registry::{self, Registry};
 use crate::plan::{self, Choice, Trim};
+use crate::presence::{self, Presence};
 use crate::preview::{self, Preview};
 use crate::sessions::browsers::{self, Browser};
 use crate::sessions::sign_in::{self, Outcome};
@@ -657,15 +658,30 @@ pub fn reveal_file(app: AppHandle, downloads: Downloads<'_>, path: String) -> Re
         .map_err(|err| AppError::internal("Couldn't open the folder.").with_details(err.to_string()))
 }
 
-/// Which of these downloaded files are still where Siphon put them, in the same
-/// order. A path Siphon didn't download counts as gone, so this can't be used
-/// to look around the disk.
+/// Where each of these downloaded files stands, in the same order: still
+/// where Siphon put it, gone, or on a drive or network folder that can't be
+/// reached. A path Siphon didn't download counts as gone, so this can't be
+/// used to look around the disk. Asked off the main thread: a network folder
+/// that can't be reached takes seconds to say so.
 #[tauri::command]
-pub fn files_present(downloads: Downloads<'_>, paths: Vec<String>) -> Vec<bool> {
-    paths
-        .into_iter()
-        .map(|path| existing(&downloads, path).is_ok())
-        .collect()
+pub async fn file_presence(downloads: Downloads<'_>, paths: Vec<String>) -> Result<Vec<Presence>> {
+    let downloads = Arc::clone(&downloads);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut checker = presence::Checker::default();
+        paths
+            .into_iter()
+            .map(PathBuf::from)
+            .map(|path| {
+                if downloads.produced(&path) {
+                    checker.check(&path)
+                } else {
+                    Presence::Gone
+                }
+            })
+            .collect()
+    })
+    .await
+    .map_err(|err| AppError::internal("Couldn't check the files.").with_details(err.to_string()))
 }
 
 /// Shows a Windows notification, but only while Siphon isn't the active
@@ -769,12 +785,11 @@ fn existing(downloads: &DownloadManager, path: String) -> Result<PathBuf> {
     if !downloads.produced(&path) {
         return Err(AppError::internal("Siphon can only open files it downloaded."));
     }
-    if path.exists() {
-        Ok(path)
-    } else {
-        Err(AppError::new(
+    match presence::Checker::default().check(&path) {
+        Presence::Here => Ok(path),
+        missing => Err(AppError::new(
             ErrorKind::Unavailable,
-            "That file isn't there any more. It may have been moved or deleted.",
-        ))
+            presence::missing_message(&missing),
+        )),
     }
 }

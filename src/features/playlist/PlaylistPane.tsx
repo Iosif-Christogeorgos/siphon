@@ -1,4 +1,4 @@
-import { useQueries, useQuery } from "@tanstack/react-query";
+import { useQueries } from "@tanstack/react-query";
 import { Check, ChevronRight, ListPlus, ListVideo, Search, X } from "lucide-react";
 import { Fragment, memo, type MouseEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { PresetArea } from "@/features/presets/PresetArea";
 import { formatBytes, formatDuration } from "@/lib/format";
 import { ipc } from "@/lib/ipc";
+import { useFilePresence } from "@/lib/presence";
 import { cn } from "@/lib/utils";
 import { useChoice, useChoices } from "@/stores/choices";
 import { type Download, isActive, useDownloads } from "@/stores/downloads";
@@ -395,14 +396,9 @@ function useHave(videos: PlaylistEntry[]): { of: Map<string, Have>; checked: boo
         .map((download) => download.path as string),
     [mine],
   );
-  const present = useQuery({
-    queryKey: ["files-present", paths],
-    queryFn: () => ipc.filesPresent(paths),
-    enabled: paths.length > 0,
-    staleTime: 0,
-  });
+  const present = useFilePresence(paths);
   return useMemo(() => {
-    const gone = new Set(paths.filter((_, index) => present.data?.[index] === false));
+    const gone = new Set(paths.filter((_, index) => (present.data?.[index]?.state ?? "here") !== "here"));
     const of = summarize(
       videos,
       // Until the files have been checked, a finished download counts; a gone one never does.

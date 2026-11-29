@@ -1,7 +1,7 @@
 import { useMemo } from "react";
 import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
-import { ipc, toAppError } from "@/lib/ipc";
+import { ipc, isFileKey, toAppError } from "@/lib/ipc";
 import type { AppError, Choice, DownloadEvent, Place, Progress, RecordRequest, TrackEdit, Trim } from "@/types";
 
 export type DownloadStatus = "queued" | "running" | "paused" | "finished" | "failed";
@@ -44,6 +44,8 @@ export interface Download extends DownloadSource {
   noteLabel?: string;
   /** A recording Siphon's closing cut short, finished once it started again. */
   recovered?: boolean;
+  /** The list row it took over (Download again), so the row moves rather than leaving and coming back. */
+  row?: string;
 }
 
 interface DownloadsState {
@@ -69,6 +71,11 @@ interface DownloadsState {
   resume: (id: string) => void;
   /** Starts a failed download again; it carries on from what it had fetched. `account` uses the site's sign-in from now on. */
   retry: (id: string, account?: boolean) => void;
+  /**
+   * Downloads a finished download's video again as it was (its quality, part
+   * and sign-in), for when its file is gone. The new download takes its row.
+   */
+  again: (id: string) => void;
   /** Takes a download off the list, stopping it and deleting partial files if needed. */
   remove: (id: string) => void;
   /** Takes every finished download off the list (the files stay). */
@@ -127,6 +134,12 @@ function persist({ byId, order }: SavedList) {
     // Storage full or unavailable: the list just won't outlive this session.
   }
 }
+
+/**
+ * Whether a download can be made again from its link: not a file on this PC
+ * (it may be gone too) and not a recording (the stream it recorded has ended).
+ */
+export const canDownloadAgain = (download: Download) => !isFileKey(download.url) && !download.record;
 
 export const isActive = (download: Download) => download.status === "queued" || download.status === "running";
 
@@ -254,6 +267,32 @@ export const useDownloads = create<DownloadsState>((set, get) => {
         account: next.account,
       });
       submit(next);
+    },
+
+    again: (id) => {
+      const old = get().byId[id];
+      if (old?.status !== "finished" || !canDownloadAgain(old)) return;
+      const download: Download = {
+        id: crypto.randomUUID(),
+        url: old.url,
+        title: old.title,
+        thumbnail: old.thumbnail,
+        with_account: old.with_account,
+        choice: old.choice,
+        trim: old.trim,
+        place: old.place ?? null,
+        status: "queued",
+        progress: WAITING,
+        path: null,
+        size: null,
+        error: null,
+        account: old.account ?? false,
+        row: old.row ?? old.id,
+      };
+      // At the end, as any new download: the list shows waiting ones in the order they start.
+      set({ byId: { ...get().byId, [download.id]: download }, order: [...get().order, download.id] });
+      drop([id]);
+      submit(download);
     },
 
     remove: (id) => {

@@ -84,7 +84,7 @@ Video and sound files dropped on the window, or picked with **Browse** beside Pa
 
 ## Queue, playlists and settings
 
-Every download joins a queue. A set number run at once (three by default) and the rest wait their turn, in order. The **Activity** button in the title bar opens the list, which holds conversions of files too, and where each can be paused, resumed, cancelled, retried, opened or shown in its folder.
+Every download joins a queue. A set number run at once (three by default) and the rest wait their turn, in order. The **Activity** button in the title bar opens the list, which holds conversions of files too, and where each can be paused, resumed, cancelled, retried, opened or shown in its folder. A finished file that has been moved or deleted since, or is on a drive that isn't connected, is shown faded with the reason, and a download can be made again from there.
 
 - **Pause** stops the download but keeps what it has fetched; **Resume** carries on from there.
 - While Siphon converts a video, its row and the bar under Download say the size the file is heading for ("≈ 103 MB"), worked out from what it has written so far.

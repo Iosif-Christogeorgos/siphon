@@ -1,11 +1,10 @@
-import { useQuery } from "@tanstack/react-query";
 import { Check, FolderOpen, List, Play } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useShallow } from "zustand/react/shallow";
 import { Button } from "@/components/ui/button";
 import { formatBytes, formatDay } from "@/lib/format";
-import { ipc } from "@/lib/ipc";
 import { spring } from "@/lib/motion";
+import { openDownloaded, useFilePresence } from "@/lib/presence";
 import { formatShortTimecode } from "@/lib/time";
 import { type Download, isActive, useDownloads } from "@/stores/downloads";
 import { useUi } from "@/stores/ui";
@@ -29,13 +28,8 @@ export function AlreadyDownloaded({ url, exclude }: { url: string; exclude: stri
 
   // Only files still where Siphon put them: a deleted or moved one is no reason to stop.
   const paths = finished.map((download) => download.path as string);
-  const present = useQuery({
-    queryKey: ["files-present", paths],
-    queryFn: () => ipc.filesPresent(paths),
-    enabled: paths.length > 0,
-    staleTime: 0,
-  });
-  const kept = present.data ? finished.filter((_, index) => present.data[index]) : [];
+  const present = useFilePresence(paths);
+  const kept = present.data ? finished.filter((_, index) => present.data[index]?.state === "here") : [];
   // The whole video if there is one, newest first; otherwise the clips.
   const whole = kept.find((download) => download.trim === null);
   const clips = kept.filter((download) => download.trim !== null);
@@ -74,11 +68,11 @@ export function AlreadyDownloaded({ url, exclude }: { url: string; exclude: stri
             </p>
             {notice ? (
               <>
-                <Button variant="ghost" size="sm" onClick={() => lead?.path && void ipc.revealFile(lead.path)}>
+                <Button variant="ghost" size="sm" onClick={() => lead?.path && openDownloaded(lead.path, "reveal")}>
                   <FolderOpen /> Show in folder
                 </Button>
                 {notice.path && (
-                  <Button variant="ghost" size="sm" onClick={() => notice.path && void ipc.openFile(notice.path)}>
+                  <Button variant="ghost" size="sm" onClick={() => notice.path && openDownloaded(notice.path)}>
                     <Play /> Open
                   </Button>
                 )}
