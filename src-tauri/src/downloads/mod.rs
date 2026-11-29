@@ -2143,6 +2143,15 @@ impl DownloadManager {
             Err(failure) => failure,
         };
 
+        // yt-dlp can make a stream's files and fail before it reports them: a
+        // site refusing the first fragment leaves an empty `.part` and its
+        // `.ytdl`, which stayed in the download folder after the download was
+        // removed. They carry this download's marker, so they are its own.
+        for file in marked_files(output_dir, &args::own_marker(job.id)).await {
+            if !stream_files.contains(&file) {
+                stream_files.push(file);
+            }
+        }
         let leftovers = Leftovers {
             stream_files,
             others: earlier_files.into_iter().chain(part_file).collect(),
@@ -2685,6 +2694,22 @@ async fn collect_lines(stream: impl AsyncRead + Unpin) -> String {
 /// downloaded streams to, with their `.part`, `.ytdl` and fragment
 /// (`-Frag12`) companions. They all carry the download's own marker, so none
 /// of them can be a file that was in the folder before.
+/// The files in `dir` whose names carry `marker` (see `args::own_marker`):
+/// one download's own, whatever yt-dlp named them.
+async fn marked_files(dir: &Path, marker: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
+        return found;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        if entry.file_name().to_str().is_some_and(|name| name.contains(marker)) {
+            found.push(entry.path());
+        }
+    }
+    found.sort();
+    found
+}
+
 pub(super) async fn remove_partial_files(stream_files: &[PathBuf]) {
     for file in stream_files {
         let (Some(dir), Some(name)) = (file.parent(), file.file_name().and_then(|name| name.to_str())) else {
@@ -2861,6 +2886,37 @@ mod saved_state_tests {
         assert!(!work.exists());
         assert!(manager.kept_ids().is_empty());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_failed_downloads_unreported_files_go_with_it() {
+        let dir = std::env::temp_dir().join(format!("siphon-marked-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let own = args::own_marker("2286de34-a79b-4318-8e9f-f730e435e3ff");
+        let other = args::own_marker("b589084b-1264-4738-9ce3-0857cfd98eda");
+        let mine = [
+            dir.join(format!("Me at the zoo{own}.f140.m4a.part")),
+            dir.join(format!("Me at the zoo{own}.f140.m4a.ytdl")),
+        ];
+        let kept = [
+            dir.join(format!("Me at the zoo{other}.f140.m4a.part")),
+            dir.join("Me at the zoo.mp4"),
+        ];
+        for file in mine.iter().chain(&kept) {
+            std::fs::write(file, b"").unwrap();
+        }
+
+        let found = marked_files(&dir, &own).await;
+        assert_eq!(found, mine.to_vec());
+        Leftovers {
+            stream_files: found,
+            ..Leftovers::default()
+        }
+        .remove()
+        .await;
+        assert!(mine.iter().all(|file| !file.exists()));
+        assert!(kept.iter().all(|file| file.exists()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
