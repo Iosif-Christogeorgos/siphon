@@ -7,6 +7,7 @@ import {
   Files,
   LoaderCircle,
   RefreshCw,
+  Scissors,
   Search,
   TriangleAlert,
   X,
@@ -64,6 +65,8 @@ type Status =
   | { kind: "unreadable"; why: string }
   | { kind: "planning"; video: VideoInfo }
   | { kind: "nothing"; video: VideoInfo; why: string }
+  /** Too long for the chosen size limit (Share): converted, it would only be refused. */
+  | { kind: "too_long"; video: VideoInfo; why: string }
   | { kind: "queued"; video: VideoInfo }
   | { kind: "ready"; video: VideoInfo; plan: PlanSummary };
 
@@ -183,10 +186,11 @@ export function FilesPane({ intake }: { intake: Intake }) {
     if (busy.has(file.key)) return { kind: "queued", video };
     if (!plan?.data) return { kind: "planning", video };
     if (plan.data.nothing) return { kind: "nothing", video, why: plan.data.nothing };
+    if (plan.data.blocked) return { kind: "too_long", video, why: plan.data.blocked };
     return { kind: "ready", video, plan: plan.data };
   });
 
-  // Every file starts selected; one with nothing to do, or that can't be read, can't be.
+  // Every file starts selected; one with nothing to do, too long for the limit, or that can't be read, can't be.
   const [selected, setSelected] = useState(() => new Set(files.map((file) => file.key)));
   const selectable = (index: number) => {
     if (tracksOn) {
@@ -196,7 +200,7 @@ export function FilesPane({ intake }: { intake: Intake }) {
       return status?.kind === "reading" || (status?.kind === "ready" && changesOf(status.draft).changed);
     }
     const kind = statuses[index]?.kind;
-    return kind !== "unreadable" && kind !== "nothing" && kind !== "queued";
+    return kind !== "unreadable" && kind !== "nothing" && kind !== "too_long" && kind !== "queued";
   };
   const [query, setQuery] = useState("");
   const shown = useMemo(() => {
@@ -252,6 +256,7 @@ export function FilesPane({ intake }: { intake: Intake }) {
     return bytes == null ? null : sum + bytes;
   }, 0);
   const leftOut = statuses.filter((status) => status.kind === "nothing").length;
+  const tooLong = statuses.filter((status) => status.kind === "too_long").length;
   const unreadable = statuses.filter((status) => status.kind === "unreadable").length;
 
   // How many were started, and whether they were copies of their tracks or conversions.
@@ -319,6 +324,7 @@ export function FilesPane({ intake }: { intake: Intake }) {
               {[
                 formatBytes(originals),
                 leftOut > 0 && `${leftOut} with nothing to do`,
+                tooLong > 0 && `${tooLong} too long for this limit`,
                 unreadable > 0 && `${unreadable} can’t be read`,
                 intake.left_out > 0 && `${intake.left_out} not video or sound, left out`,
                 intake.over > 0 && `${intake.over} more left out (${files.length} at most at once)`,
@@ -524,7 +530,9 @@ export function FilesPane({ intake }: { intake: Intake }) {
               ? `Reading their tracks… ${chosen.length - waiting} of ${chosen.length}`
               : `Save ${chosen.length} ${chosen.length === 1 ? "copy" : "copies"}`
           : chosen.length === 0
-            ? "Select files to convert"
+            ? tooLong > 0 && files.every((_, index) => !selectable(index))
+              ? "Too long for this limit"
+              : "Select files to convert"
             : waiting > 0
               ? `Reading the files… ${chosen.length - waiting} of ${chosen.length}`
               : `Convert ${chosen.length} ${chosen.length === 1 ? "file" : "files"}`}
@@ -739,6 +747,16 @@ function Badge({ status }: { status: Status }) {
           <span className="flex shrink-0 items-center gap-1 rounded-md bg-success/12 px-1.5 py-0.5 text-[11px] font-medium text-success">
             <Check className="size-3" strokeWidth={2.5} />
             {shortReason(status.why)}
+          </span>
+        </Hint>
+      );
+    case "too_long":
+      // Amber, as the single file's note says it: not an error, a limit to change or a part to pick.
+      return (
+        <Hint label={status.why} className="max-w-64 text-pretty">
+          <span className="flex shrink-0 items-center gap-1 rounded-md bg-caution-soft px-1.5 py-0.5 text-[11px] font-medium text-foreground">
+            <Scissors className="size-3 text-caution-foreground" />
+            Too long for this limit
           </span>
         </Hint>
       );
