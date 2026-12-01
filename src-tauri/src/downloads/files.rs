@@ -76,13 +76,16 @@ pub(super) struct FilesGate {
 impl DownloadManager {
     /// Converts a file on this PC as `choice` says (`trim`: the part to
     /// keep, from the file's start) and returns what was made. Nothing is
-    /// made when the file already is what was asked for.
+    /// made when the file already is what was asked for, unless it is one of
+    /// a batch for a device (`device`): then it goes in the batch's folder,
+    /// converted, or copied as it is if it already plays there.
     pub(super) async fn run_file(
         &self,
         job: &JobContext<'_>,
         original: &Original,
         choice: &Choice,
         trim: Option<Trim>,
+        device: bool,
     ) -> Result<Done> {
         job.emit(Tracker::queued());
         let video = local::read(job.app, job.bins, &original.key()).await?;
@@ -114,17 +117,181 @@ impl DownloadManager {
         if let Some(reason) = &recipe.blocked {
             return Err(AppError::new(ErrorKind::TooLong, reason.clone()));
         }
-        // The window doesn't start such a conversion; should one come, it makes nothing.
+        let device = if device {
+            original.folder().and_then(|folder| local::device_folder(folder, choice))
+        } else {
+            None
+        };
         if let Some(why) = local::nothing_to_do(&video, choice, &recipe) {
+            // It already plays on the device: it joins the others as it is.
+            if let Some(device) = &device {
+                if !self.wait_for_turn(job.id, Load::Disk).await {
+                    return Err(AppError::cancelled());
+                }
+                let copied = self.copy_file(job, original, device, &why).await;
+                self.end_turn(Load::Disk);
+                return copied;
+            }
+            // The window doesn't start such a conversion; should one come, it makes nothing.
             return Err(AppError::new(ErrorKind::Unsupported, why));
         }
         let load = Load::of(&recipe);
         if !self.wait_for_turn(job.id, load).await {
             return Err(AppError::cancelled());
         }
-        let made = self.convert_file(job, original, &file, choice, &recipe, trim).await;
+        let made = self
+            .convert_file(job, original, &file, choice, &recipe, trim, device.as_deref())
+            .await;
         self.end_turn(load);
         made
+    }
+
+    /// Where a file of a batch for a device goes: the batch's folder, made if
+    /// missing (and whether it was made here, to be taken away again if
+    /// nothing comes of it), or, if it can't be made or written to, a folder
+    /// of the same name in the download folder, with a note.
+    async fn device_place(&self, job: &JobContext<'_>, device: &Path) -> Result<Placed> {
+        let made = !device.exists() && tokio::fs::create_dir(device).await.is_ok();
+        if local::writable(device, job.id) {
+            return Ok(Placed {
+                folder: device.to_path_buf(),
+                note: None,
+                made: made.then(|| device.to_path_buf()),
+            });
+        }
+        if made {
+            let _ = tokio::fs::remove_dir(device).await;
+        }
+        let name = device.file_name().unwrap_or_default();
+        let folder = job.output_dir().await?.join(name);
+        let made = !folder.exists() && tokio::fs::create_dir(&folder).await.is_ok();
+        Ok(Placed {
+            note: Some(Note {
+                text: format!(
+                    "Saved in {} in your download folder, because the files' own folder can't be written to.",
+                    name.to_string_lossy()
+                ),
+                label: "In download folder",
+            }),
+            made: made.then(|| folder.clone()),
+            folder,
+        })
+    }
+
+    /// Claims `name` in a batch's device folder for this job. A file already
+    /// there, or another of the batch about to be, is kept: this one is left
+    /// out with why, rather than replacing it or making a second of it.
+    fn device_claim(&self, folder: &Path, name: &str, id: &str) -> Result<std::path::PathBuf> {
+        let output = folder.join(name);
+        if self.claim(&output, id) {
+            return Ok(output);
+        }
+        let folder_name = folder.file_name().unwrap_or_default().to_string_lossy();
+        Err(AppError::new(
+            ErrorKind::AlreadyThere,
+            format!("{folder_name} already has a file called {name}. It's kept as it is, and this file is left out."),
+        ))
+    }
+
+    /// A file that already plays on a batch's device, copied into its folder
+    /// as it is, under its own name, and checked to be whole before it gets
+    /// that name. The original is only read.
+    async fn copy_file(&self, job: &JobContext<'_>, original: &Original, device: &Path, why: &str) -> Result<Done> {
+        let mut tracker = Tracker::converting();
+        tracker.set_pass_stage(Stage::Copying);
+        job.emit(tracker.on_convert(0.0));
+        let place = self.device_place(job, device).await?;
+        let copied = self.copy_into(job, original, &place.folder, &mut tracker).await;
+        if copied.is_err() {
+            place.take_back().await;
+        }
+        // "This already plays on Windows 11. Nothing to convert." → "This already plays on Windows 11. Copied as it is."
+        let said = why.trim_end_matches(" Nothing to convert.");
+        let note = place.note.unwrap_or(Note {
+            text: format!("{said} Copied as it is, not converted."),
+            label: "Copied",
+        });
+        Ok(Done::file(copied?, Some(note)))
+    }
+
+    async fn copy_into(
+        &self,
+        job: &JobContext<'_>,
+        original: &Original,
+        folder: &Path,
+        tracker: &mut Tracker,
+    ) -> Result<std::path::PathBuf> {
+        let size = tokio::fs::metadata(original.path()).await?.len();
+        if let Some(free) = free_space(folder) {
+            let needs = size + 256 * 1024 * 1024;
+            if free < needs {
+                return Err(AppError::new(
+                    ErrorKind::DiskFull,
+                    format!(
+                        "There isn't room for it on the disk: it needs about {}, and {} is free.",
+                        size_text(needs),
+                        size_text(free)
+                    ),
+                ));
+            }
+        }
+        let output = self.device_claim(folder, &original.name(), job.id)?;
+        let partial = local::partial_name(&output, job.id);
+        let copied = self.copy_bytes(job, original.path(), &partial, size, tracker).await;
+        if let Err(error) = copied {
+            let _ = tokio::fs::remove_file(&partial).await;
+            return Err(error);
+        }
+        tokio::fs::rename(&partial, &output).await?;
+        Ok(output)
+    }
+
+    /// Copies `source` to `partial` a piece at a time, saying how far it is
+    /// and stopping when the job is paused or cancelled; checked to be the
+    /// whole file, and given the original's time of change, as Explorer's copy is.
+    async fn copy_bytes(
+        &self,
+        job: &JobContext<'_>,
+        source: &Path,
+        partial: &Path,
+        size: u64,
+        tracker: &mut Tracker,
+    ) -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut from = tokio::fs::File::open(source).await?;
+        let mut to = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(partial)
+            .await?;
+        let mut buffer = vec![0u8; 4 * 1024 * 1024];
+        let mut done = 0u64;
+        loop {
+            if self.stop_of(job.id).is_some() {
+                return Err(AppError::cancelled());
+            }
+            let read = from.read(&mut buffer).await?;
+            if read == 0 {
+                break;
+            }
+            to.write_all(&buffer[..read]).await?;
+            done += read as u64;
+            if size > 0 {
+                job.emit(tracker.on_convert(done as f64 / size as f64));
+            }
+        }
+        to.flush().await?;
+        let to = to.into_std().await;
+        to.sync_all()?;
+        if let Ok(changed) = std::fs::metadata(source).and_then(|meta| meta.modified()) {
+            let _ = to.set_modified(changed);
+        }
+        if to.metadata()?.len() != size || done != size {
+            return Err(AppError::internal(
+                "The copy came out shorter than the file. The file may have changed while it was copied: try again.",
+            ));
+        }
+        Ok(())
     }
 
     /// Keeps the tracks of an MKV on this PC that `edit` says, copied as they
@@ -334,7 +501,9 @@ impl DownloadManager {
     }
 
     /// Makes the file beside the original (or in the download folder, if its
-    /// own folder can't be written to), checked before it gets its name.
+    /// own folder can't be written to), checked before it gets its name; or,
+    /// for a batch for a device, in its folder (`device`), under its own name.
+    #[allow(clippy::too_many_arguments)]
     async fn convert_file(
         &self,
         job: &JobContext<'_>,
@@ -343,22 +512,49 @@ impl DownloadManager {
         choice: &Choice,
         recipe: &Recipe,
         trim: Option<Trim>,
+        device: Option<&Path>,
     ) -> Result<Done> {
         let mut tracker = Tracker::converting();
         job.emit(tracker.on_convert(0.0));
-        let (folder, note) = match original.folder().filter(|folder| local::writable(folder, job.id)) {
-            Some(folder) => (folder.to_path_buf(), None),
-            None => (
-                job.output_dir().await?,
-                Some(Note {
-                    text: "Saved in your download folder, because the file's own folder can't be written to."
-                        .to_string(),
-                    label: "In download folder",
-                }),
-            ),
+        let place = match device {
+            Some(device) => self.device_place(job, device).await?,
+            None => match original.folder().filter(|folder| local::writable(folder, job.id)) {
+                Some(folder) => Placed::beside(folder),
+                None => Placed {
+                    folder: job.output_dir().await?,
+                    note: Some(Note {
+                        text: "Saved in your download folder, because the file's own folder can't be written to."
+                            .to_string(),
+                        label: "In download folder",
+                    }),
+                    made: None,
+                },
+            },
         };
+        let made = self
+            .convert_into(job, original, file, choice, recipe, trim, device.is_some(), &place.folder, &mut tracker)
+            .await;
+        if made.is_err() {
+            place.take_back().await;
+        }
+        Ok(Done::file(made?, place.note))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn convert_into(
+        &self,
+        job: &JobContext<'_>,
+        original: &Original,
+        file: &LocalFile,
+        choice: &Choice,
+        recipe: &Recipe,
+        trim: Option<Trim>,
+        device: bool,
+        folder: &Path,
+        tracker: &mut Tracker,
+    ) -> Result<std::path::PathBuf> {
         // A disk filled to the brim fails a conversion halfway, after minutes of it.
-        if let (Some(free), Some(needs)) = (free_space(&folder), room_needed(recipe)) {
+        if let (Some(free), Some(needs)) = (free_space(folder), room_needed(recipe)) {
             if free < needs {
                 return Err(AppError::new(
                     ErrorKind::DiskFull,
@@ -370,22 +566,26 @@ impl DownloadManager {
                 ));
             }
         }
-        let name = local::output_name(&original.stem(), choice, recipe, trim);
-        let output = self.unique_output(folder.join(name), job.id);
+        let output = if device {
+            self.device_claim(folder, &local::device_name(&original.name(), Some(recipe.container.ext())), job.id)?
+        } else {
+            let name = local::output_name(&original.stem(), choice, recipe, trim);
+            self.unique_output(folder.join(name), job.id)
+        };
         let partial = local::partial_name(&output, job.id);
         let work = work_dir(job.app, job.id)?;
         tokio::fs::create_dir_all(&work).await?;
         let made = if recipe.video.is_some() {
-            self.make_video(job, recipe, original.path(), &output, &partial, &work, &mut tracker)
+            self.make_video(job, recipe, original.path(), &output, &partial, &work, tracker)
                 .await
         } else {
-            self.make_sound(job, recipe, original.path(), &output, &partial, file, &mut tracker)
+            self.make_sound(job, recipe, original.path(), &output, &partial, file, tracker)
                 .await
         };
         // Only Siphon's own: the two-pass log, a smart cut's pieces.
         let _ = tokio::fs::remove_dir_all(&work).await;
         made?;
-        Ok(Done::file(output, note))
+        Ok(output)
     }
 
     /// Video: copied into another file type, cut, or converted, by the steps
@@ -467,6 +667,33 @@ impl DownloadManager {
 /// The room a conversion needs on its disk: what it is likely to make, a
 /// fifth more for a picture busier than expected, and a quarter of a
 /// gigabyte to spare. None when the size can't be told.
+/// The folder a file is made in, anything worth saying about where, and the
+/// folder itself if it was made for it (a batch's device folder), to be taken
+/// away again if nothing comes of it and it is empty.
+struct Placed {
+    folder: std::path::PathBuf,
+    note: Option<Note>,
+    made: Option<std::path::PathBuf>,
+}
+
+impl Placed {
+    fn beside(folder: &Path) -> Self {
+        Placed {
+            folder: folder.to_path_buf(),
+            note: None,
+            made: None,
+        }
+    }
+
+    /// Takes away the folder made for a file that didn't come about, if
+    /// nothing else is in it: another of the batch may have written there since.
+    async fn take_back(&self) {
+        if let Some(made) = &self.made {
+            let _ = tokio::fs::remove_dir(made).await;
+        }
+    }
+}
+
 /// Where a copy keeping some of an MKV's tracks goes, beside the original:
 /// under the same name, which media servers read the title and episode from.
 const EDITED: &str = "Edited";

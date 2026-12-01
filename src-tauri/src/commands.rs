@@ -349,7 +349,12 @@ pub async fn plan_download(
     let video = remembered(&app, &bins, &cache, &url).await?;
     let caps = caps.get(&bins).await;
     if video.live.is_none() {
-        return explain::summarize(&video, &choice, trim, &caps);
+        let mut summary = explain::summarize(&video, &choice, trim, &caps)?;
+        // A batch of files for a device goes in a folder of its own: where, and whether a file there has the name.
+        if let Some(file) = &video.file {
+            summary.device = local::device_output(file, &choice, summary.ext, summary.nothing.is_some());
+        }
+        return Ok(summary);
     }
     let from_start = from_start.unwrap_or(false);
     let mut summary = plan::live::summarize(&video, &choice, from_start, &caps)?;

@@ -2,9 +2,11 @@ import { useMemo } from "react";
 import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
 import { ipc, isFileKey, toAppError } from "@/lib/ipc";
+import { queryClient } from "@/lib/queryClient";
 import type { AppError, Choice, DownloadEvent, Place, Progress, RecordRequest, TrackEdit, Trim } from "@/types";
 
-export type DownloadStatus = "queued" | "running" | "paused" | "finished" | "failed";
+/** `left_out`: a file of a batch for a device that wasn't converted (it can't be read, or can't meet the limit), said in Activity. */
+export type DownloadStatus = "queued" | "running" | "paused" | "finished" | "failed" | "left_out";
 
 /** What a download is of: enough to start it and to show it in the queue. */
 export interface DownloadSource {
@@ -46,6 +48,8 @@ export interface Download extends DownloadSource {
   recovered?: boolean;
   /** The list row it took over (Download again), so the row moves rather than leaving and coming back. */
   row?: string;
+  /** A file on this PC in a batch for a device: it goes in the batch's folder (see `DownloadRequest.device`). */
+  device?: boolean;
 }
 
 interface DownloadsState {
@@ -60,7 +64,14 @@ interface DownloadsState {
     place?: Place | null,
     record?: RecordRequest | null,
     tracks?: TrackEdit | null,
+    device?: boolean,
   ) => string;
+  /**
+   * Says in the list that a file of a batch for a device was left out of its
+   * folder, and why (`error`): it can't be read, or can't meet the limit.
+   * Nothing is started.
+   */
+  leaveOut: (source: DownloadSource, choice: Choice, error: AppError) => void;
   /** Ends a recording there and makes it into its file. */
   stop: (id: string) => void;
   /** Shows the recordings the backend is finishing after Siphon closed mid-recording. */
@@ -78,7 +89,7 @@ interface DownloadsState {
   again: (id: string) => void;
   /** Takes a download off the list, stopping it and deleting partial files if needed. */
   remove: (id: string) => void;
-  /** Takes every finished download off the list (the files stay). */
+  /** Takes every finished download, and every file left out, off the list (the files stay). */
   clearFinished: () => void;
   /** Resumes every paused download. */
   resumeAll: () => void;
@@ -120,9 +131,9 @@ function restore(): SavedList {
   }
 }
 
-/** Writes the list, keeping only the newest finished downloads. */
+/** Writes the list, keeping only the newest finished downloads (and files left out). */
 function persist({ byId, order }: SavedList) {
-  const finished = order.filter((id) => byId[id]?.status === "finished");
+  const finished = order.filter((id) => byId[id]?.status === "finished" || byId[id]?.status === "left_out");
   const dropped = new Set(finished.slice(0, Math.max(0, finished.length - MAX_FINISHED)));
   const kept = order.filter((id) => !dropped.has(id));
   try {
@@ -169,16 +180,16 @@ export const useDownloads = create<DownloadsState>((set, get) => {
    * or failed.
    */
   const submit = (download: Download) => {
-    const { id, url, choice, trim, place = null, account = false, record = null, tracks = null } = download;
+    const { id, url, choice, trim, place = null, account = false, record = null, tracks = null, device = false } = download;
     ipc
-      .startDownload({ id, url, choice, trim, place, account, record, tracks })
+      .startDownload({ id, url, choice, trim, place, account, record, tracks, device })
       .catch((error) => patch(id, { status: "failed", error: toAppError(error) }));
   };
 
   return {
     ...restore(),
 
-    start: (source, choice, trim, place = null, record = null, tracks = null) => {
+    start: (source, choice, trim, place = null, record = null, tracks = null, device = false) => {
       const download: Download = {
         ...source,
         id: crypto.randomUUID(),
@@ -187,6 +198,7 @@ export const useDownloads = create<DownloadsState>((set, get) => {
         place,
         record,
         tracks,
+        device,
         status: "queued",
         progress: WAITING,
         path: null,
@@ -197,6 +209,23 @@ export const useDownloads = create<DownloadsState>((set, get) => {
       set({ byId: { ...get().byId, [download.id]: download }, order: [...get().order, download.id] });
       submit(download);
       return download.id;
+    },
+
+    leaveOut: (source, choice, error) => {
+      const download: Download = {
+        ...source,
+        id: crypto.randomUUID(),
+        choice,
+        trim: null,
+        device: true,
+        status: "left_out",
+        progress: WAITING,
+        path: null,
+        size: null,
+        error,
+        finishedAt: Date.now(),
+      };
+      set({ byId: { ...get().byId, [download.id]: download }, order: [...get().order, download.id] });
     },
 
     pause: (id) => void ipc.pauseDownload(id),
@@ -299,11 +328,12 @@ export const useDownloads = create<DownloadsState>((set, get) => {
       const download = get().byId[id];
       if (!download) return;
       // The backend stops it if it runs, and deletes what a paused or failed one left behind.
-      if (download.status !== "finished") void ipc.cancelDownload(id);
+      if (download.status !== "finished" && download.status !== "left_out") void ipc.cancelDownload(id);
       drop([id]);
     },
 
-    clearFinished: () => drop(get().order.filter((id) => get().byId[id]?.status === "finished")),
+    clearFinished: () =>
+      drop(get().order.filter((id) => get().byId[id]?.status === "finished" || get().byId[id]?.status === "left_out")),
 
     resumeAll: () => {
       for (const id of get().order) get().resume(id);
@@ -339,9 +369,18 @@ export const useDownloads = create<DownloadsState>((set, get) => {
             finishedAt: Date.now(),
             progress: { stage: "finishing", fraction: 1, speed: null, eta: null },
           });
+          // A file now in a batch's device folder: planned again, the list says it is there.
+          if (get().byId[event.id]?.device) {
+            void queryClient.invalidateQueries({ queryKey: ["plan", get().byId[event.id]?.url] });
+          }
           break;
         case "failed":
-          patch(event.id, { status: "failed", error: event.error });
+          // A file of its name already in a batch's folder: left out on purpose, as the list said it would be.
+          patch(event.id, {
+            status: event.error.kind === "already_there" ? "left_out" : "failed",
+            error: event.error,
+            ...(event.error.kind === "already_there" && { finishedAt: Date.now() }),
+          });
           break;
         case "paused":
           patch(event.id, { status: "paused" });

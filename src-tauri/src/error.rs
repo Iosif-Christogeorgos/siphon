@@ -28,6 +28,9 @@ pub enum ErrorKind {
     Busy,
     /// Share: too long to fit the size limit at a quality worth having.
     TooLong,
+    /// A batch for a device: a file of the same name is already in its folder,
+    /// and is kept rather than overwritten.
+    AlreadyThere,
     Internal,
 }
 

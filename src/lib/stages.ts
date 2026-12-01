@@ -20,6 +20,7 @@ export const STAGE_LABELS: Record<Stage, string> = {
   reconnecting: "Stream paused, waiting for it",
   finalizing: "Finishing the recording",
   copying_tracks: "Copying its tracks",
+  copying: "Copying it as it is",
 };
 
 /** Stages that wait rather than work: their name says so, and nothing moves. */

@@ -40,6 +40,9 @@ pub enum Stage {
     Finalizing,
     /// Copying the tracks of an MKV that were chosen into a new file (see `local::mkv`).
     CopyingTracks,
+    /// Copying a file on this PC as it is into a batch's device folder: it
+    /// already plays there (see `local::device_folder`).
+    Copying,
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -30,7 +30,9 @@ use crate::error::{AppError, ErrorKind, Result};
 use crate::plan::tracks::FileTracks;
 use crate::process;
 use crate::ytdlp::metadata::VideoInfo;
-pub use output::{nothing_to_do, output_name, partial_name, writable};
+pub use output::{
+    device_folder, device_name, device_output, nothing_to_do, output_name, partial_name, writable, DeviceOutput,
+};
 pub use probe::Probe;
 
 /// What the webview calls a file by, in place of a link: `siphon-file:` and its id.

@@ -123,6 +123,11 @@ pub struct DownloadRequest {
     /// of converting it as `choice` says (see `local::mkv`).
     #[serde(default)]
     pub tracks: Option<crate::local::mkv::edit::TrackEdit>,
+    /// For a file on this PC, converted in a batch for a device: it goes in
+    /// the batch's folder beside its own, and is copied there as it is if it
+    /// already plays on the device (see `local::device_folder`).
+    #[serde(default)]
+    pub device: bool,
 }
 
 /// How a job ended well: the finished file, and anything worth saying about it.
@@ -609,7 +614,11 @@ impl DownloadManager {
                 (Source::File(original), _) => {
                     let outcome = match &request.tracks {
                         Some(edit) => manager.run_tracks(&job(), original, edit).await,
-                        None => manager.run_file(&job(), original, &request.choice, request.trim).await,
+                        None => {
+                            manager
+                                .run_file(&job(), original, &request.choice, request.trim, request.device)
+                                .await
+                        },
                     };
                     if let Err(error) = &outcome {
                         if error.kind != ErrorKind::Cancelled {

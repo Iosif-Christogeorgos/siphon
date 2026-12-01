@@ -4,6 +4,9 @@
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 
+use serde::Serialize;
+
+use super::LocalFile;
 use crate::plan::codecs::Container;
 use crate::plan::registry::{Group, TargetId, TierId};
 use crate::plan::{Choice, Recipe, Trim};
@@ -101,6 +104,71 @@ fn label(choice: &Choice) -> Option<&'static str> {
             _ => "TikTok",
         },
         TargetId::Music | TargetId::Original | TargetId::Max => return None,
+    })
+}
+
+/// The folder a batch for a device or a chat app goes into, all together:
+/// beside the files' own folder, named after it and what it is for
+/// ("Season 1 (For Windows)"), so the originals stay as they are and each
+/// folder converted gets one of its own. A drive's root has nothing beside
+/// it: the folder goes in it ("D:\For Windows"). None for a choice made for
+/// no device (sound, Max quality, Customize), whose files go beside each one.
+pub fn device_folder(folder: &Path, choice: &Choice) -> Option<PathBuf> {
+    let label = label(choice)?;
+    Some(match (folder.parent(), folder.file_name()) {
+        (Some(parent), Some(name)) => parent.join(format!("{} (For {label})", name.to_string_lossy())),
+        _ => folder.join(format!("For {label}")),
+    })
+}
+
+/// What a file is called in its device folder: its own name, as the
+/// folder's says what it is for. A converted copy takes its file type's
+/// extension (`ext`: "Clip.mp4"); a file that already plays there is copied
+/// as it is ("Clip.m4v"), for which `ext` is None.
+pub fn device_name(name: &str, ext: Option<&str>) -> String {
+    let stem = Path::new(name)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or_else(|| name.to_string());
+    match ext {
+        Some(ext) => format!("{stem}.{ext}"),
+        None => name.to_string(),
+    }
+}
+
+/// Where a file of a batch for a device goes, for the window to say before
+/// it starts: its folder, its name there, and whether a file already has
+/// that name (it is kept, and the file left out).
+#[derive(Debug, Clone, Serialize)]
+pub struct DeviceOutput {
+    /// The folder, in full.
+    pub folder: String,
+    /// "Season 1 (For Windows)"
+    pub folder_name: String,
+    /// The folder is already there, from an earlier batch: what it holds stays.
+    pub folder_exists: bool,
+    /// "Ep 01.mp4"
+    pub name: String,
+    /// A file of that name is already in the folder.
+    pub taken: bool,
+}
+
+/// Where `file` goes in a batch for `choice`'s device (see `device_folder`):
+/// converted to a file of type `ext`, or copied as it is when there is
+/// nothing to convert. None for a choice made for no device.
+pub fn device_output(file: &LocalFile, choice: &Choice, ext: &str, nothing: bool) -> Option<DeviceOutput> {
+    let folder = device_folder(Path::new(&file.folder), choice)?;
+    let name = device_name(&file.name, (!nothing).then_some(ext));
+    Some(DeviceOutput {
+        taken: folder.join(&name).exists(),
+        folder_exists: folder.is_dir(),
+        folder_name: folder
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        folder: folder.to_string_lossy().into_owned(),
+        name,
     })
 }
 
@@ -303,6 +371,37 @@ mod tests {
             }
         });
         assert_eq!(name(&reels, None), "Clip (Reels).mp4");
+    }
+
+    #[test]
+    fn a_batch_for_a_device_goes_in_a_folder_beside_its_own() {
+        let folder = |dir: &str, choice: &Choice| device_folder(Path::new(dir), choice);
+        assert_eq!(
+            folder(r"C:\Videos\Season 1", &preset(TargetId::Windows)),
+            Some(PathBuf::from(r"C:\Videos\Season 1 (For Windows)"))
+        );
+        assert_eq!(
+            folder(r"C:\Videos\Season 1", &preset(TargetId::Apple)),
+            Some(PathBuf::from(r"C:\Videos\Season 1 (For iPhone)"))
+        );
+        assert_eq!(
+            folder(r"C:\Videos", &preset(TargetId::Discord)),
+            Some(PathBuf::from(r"C:\Videos (For Discord)"))
+        );
+        // A drive's root has nothing beside it.
+        assert_eq!(folder(r"D:\", &preset(TargetId::Tv)), Some(PathBuf::from(r"D:\For TV")));
+        // Made for no device: beside each file, as before.
+        assert_eq!(folder(r"C:\Videos", &preset(TargetId::Music)), None);
+        assert_eq!(folder(r"C:\Videos", &preset(TargetId::Max)), None);
+    }
+
+    #[test]
+    fn a_file_keeps_its_own_name_in_its_device_folder() {
+        let mkv = file("mkv", Some("h264"), Some("aac"), 4000.0);
+        let recipe = plan(&mkv, &preset(TargetId::Windows), None, &Capabilities::BASIC).unwrap();
+        assert_eq!(device_name("Ep 01.mkv", Some(recipe.container.ext())), "Ep 01.mp4");
+        assert_eq!(device_name("Ep 02.m4v", None), "Ep 02.m4v");
+        assert_eq!(device_name("Ep 03.final.ts", Some("mp4")), "Ep 03.final.mp4");
     }
 
     #[test]

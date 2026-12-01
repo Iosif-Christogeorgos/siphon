@@ -1,6 +1,7 @@
 import {
   ChevronRight,
   CircleAlert,
+  FolderCheck,
   HardDrive,
   Lock,
   LogIn,
@@ -31,6 +32,7 @@ const PRESENTATION: Record<ErrorKind, { icon: LucideIcon; title: string }> = {
   setup: { icon: CircleAlert, title: "Not ready yet" },
   busy: { icon: CircleAlert, title: "Busy right now" },
   too_long: { icon: Scissors, title: "Too long for this limit" },
+  already_there: { icon: FolderCheck, title: "Already in its folder" },
   cancelled: { icon: CircleAlert, title: "Cancelled" },
   internal: { icon: CircleAlert, title: "Something went wrong" },
 };

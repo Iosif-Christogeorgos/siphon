@@ -3,8 +3,12 @@ import {
   AudioLines,
   Check,
   ChevronDown,
+  Copy,
   Download,
   Files,
+  FolderCheck,
+  FolderOutput,
+  Info,
   LoaderCircle,
   RefreshCw,
   Scissors,
@@ -37,7 +41,7 @@ import { isActive, useDownloads } from "@/stores/downloads";
 import { syncsOf, useSubSync, useSyncsLeaveWith } from "@/stores/subsync";
 import { useTrim } from "@/stores/trim";
 import { useUi } from "@/stores/ui";
-import type { Intake, LocalFile, MkvContents, PlanSummary, VideoInfo } from "@/types";
+import type { DeviceOutput, Intake, LocalFile, MkvContents, PlanSummary, VideoInfo } from "@/types";
 
 /** Long enough a list that finding a file by name helps. */
 const SEARCH_FROM = 10;
@@ -67,6 +71,10 @@ type Status =
   | { kind: "nothing"; video: VideoInfo; why: string }
   /** Too long for the chosen size limit (Share): converted, it would only be refused. */
   | { kind: "too_long"; video: VideoInfo; why: string }
+  /** A batch for a device: it already plays there, and is copied into the folder as it is. */
+  | { kind: "copy"; video: VideoInfo; plan: PlanSummary; why: string }
+  /** A batch for a device: the folder already has a file of its name, which is kept. */
+  | { kind: "there"; video: VideoInfo; plan: PlanSummary }
   | { kind: "queued"; video: VideoInfo }
   | { kind: "ready"; video: VideoInfo; plan: PlanSummary };
 
@@ -82,12 +90,15 @@ type TrackStatus =
  * and convert them in one go. Each file is read (three at a time, by the
  * backend) and planned on its own as the list fills in; one that already is
  * what was asked for is marked and left out, and so is one that can't be
- * read. What is made goes beside each file.
+ * read. What is made goes beside each file; for a device or a chat app, in
+ * one folder beside theirs, with the files that already play there copied in
+ * as they are (`local::device_folder`).
  */
 export function FilesPane({ intake }: { intake: Intake }) {
   const choice = useChoice();
   const customizing = useChoices((state) => state.choices !== null && state.choices.active.kind !== "preset");
   const start = useDownloads((state) => state.start);
+  const leaveOut = useDownloads((state) => state.leaveOut);
   const openPanel = useUi((state) => state.openPanel);
   const files = intake.files;
 
@@ -185,10 +196,33 @@ export function FilesPane({ intake }: { intake: Intake }) {
     const video = read.data;
     if (busy.has(file.key)) return { kind: "queued", video };
     if (!plan?.data) return { kind: "planning", video };
-    if (plan.data.nothing) return { kind: "nothing", video, why: plan.data.nothing };
+    if (plan.data.device?.taken) return { kind: "there", video, plan: plan.data };
+    if (plan.data.nothing) {
+      return plan.data.device
+        ? { kind: "copy", video, plan: plan.data, why: plan.data.nothing }
+        : { kind: "nothing", video, why: plan.data.nothing };
+    }
     if (plan.data.blocked) return { kind: "too_long", video, why: plan.data.blocked };
     return { kind: "ready", video, plan: plan.data };
   });
+  // A device or a chat app: everything that plays there goes in one folder beside the files' own.
+  const devices = plans.flatMap((plan) => (plan.data?.device ? [plan.data.device] : []));
+  const forDevice = !tracksOn && devices.length > 0;
+  // Each folder once; there already if any plan found it so (one planned before it was made doesn't know).
+  const deviceFolders = [
+    ...devices
+      .reduce((folders, device) => {
+        const known = folders.get(device.folder);
+        return folders.set(device.folder, { ...device, folder_exists: device.folder_exists || known?.folder_exists === true });
+      }, new Map<string, DeviceOutput>())
+      .values(),
+  ];
+  /** The device folder a file of `folder` goes in, as far as the plans tell. */
+  const deviceFolderOf = (folder: string) =>
+    files.flatMap((file, index) => {
+      const device = plans[index]?.data?.device;
+      return file.folder === folder && device ? [device.folder_name] : [];
+    })[0];
 
   // Every file starts selected; one with nothing to do, too long for the limit, or that can't be read, can't be.
   const [selected, setSelected] = useState(() => new Set(files.map((file) => file.key)));
@@ -200,7 +234,7 @@ export function FilesPane({ intake }: { intake: Intake }) {
       return status?.kind === "reading" || (status?.kind === "ready" && changesOf(status.draft).changed);
     }
     const kind = statuses[index]?.kind;
-    return kind !== "unreadable" && kind !== "nothing" && kind !== "too_long" && kind !== "queued";
+    return kind !== "unreadable" && kind !== "nothing" && kind !== "too_long" && kind !== "there" && kind !== "queued";
   };
   const [query, setQuery] = useState("");
   const shown = useMemo(() => {
@@ -245,22 +279,33 @@ export function FilesPane({ intake }: { intake: Intake }) {
   const shownSelectable = shown.filter((row) => selectable(row.index));
   const allShown = shownSelectable.length > 0 && shownSelectable.every((row) => selected.has(row.file.key));
   // Still being read or planned: a file is only started once its plan says there is something to make.
-  const waiting = chosen.filter((index) =>
-    tracksOn ? trackStatuses[index]?.kind !== "ready" : statuses[index]?.kind !== "ready",
-  ).length;
+  const waiting = chosen.filter((index) => {
+    if (tracksOn) return trackStatuses[index]?.kind !== "ready";
+    const kind = statuses[index]?.kind;
+    return kind !== "ready" && kind !== "copy";
+  }).length;
   // Unknown if any one's is: a file that doesn't say its tracks' sizes summed as nothing ("≈ 0 B").
   const total = chosen.reduce<number | null>((sum, index) => {
     const status = tracksOn ? trackStatuses[index] : statuses[index];
-    if (sum === null || status?.kind !== "ready") return sum;
+    if (sum === null) return sum;
+    // A copy is the file's own size.
+    if (status?.kind === "copy") return sum + (files[index]?.size ?? 0);
+    if (status?.kind !== "ready") return sum;
     const bytes = "draft" in status ? sizeOf(status.draft, status.contents) : status.plan.estimated_size;
     return bytes == null ? null : sum + bytes;
   }, 0);
   const leftOut = statuses.filter((status) => status.kind === "nothing").length;
+  const copies = statuses.filter((status) => status.kind === "copy").length;
+  const there = statuses.filter((status) => status.kind === "there").length;
+  const ready = statuses.filter((status) => status.kind === "ready").length;
+  const chosenCopies = chosen.filter((index) => statuses[index]?.kind === "copy").length;
   const tooLong = statuses.filter((status) => status.kind === "too_long").length;
   const unreadable = statuses.filter((status) => status.kind === "unreadable").length;
 
   // How many were started, and whether they were copies of their tracks or conversions.
-  const [added, setAdded] = useState({ count: 0, copies: false });
+  const [added, setAdded] = useState({ count: 0, copies: false, leftOut: 0 });
+  // The files already said in Activity to be left out of a device folder, so a second Convert doesn't say them again.
+  const reported = useRef(new Set<string>());
   const convert = () => {
     if (!choice || waiting > 0) return;
     if (tracksOn) {
@@ -273,18 +318,44 @@ export function FilesPane({ intake }: { intake: Intake }) {
         start({ url: file.key, title: file.name, thumbnail }, choice, null, null, null, editOf(status.draft));
       }
       setSelected(new Set());
-      setAdded({ count: chosen.length, copies: true });
+      setAdded({ count: chosen.length, copies: true, leftOut: 0 });
       openPanel("downloads");
       return;
     }
     for (const index of chosen) {
       const file = files[index];
       const status = statuses[index];
-      if (!file || status?.kind !== "ready") continue;
-      start({ url: file.key, title: file.name, thumbnail: status.video.thumbnail }, choice, null);
+      if (!file || (status?.kind !== "ready" && status?.kind !== "copy")) continue;
+      const source = { url: file.key, title: file.name, thumbnail: status.video.thumbnail };
+      if (forDevice) start(source, choice, null, null, null, null, true);
+      else start(source, choice, null);
+    }
+    // For a device, the files that can't go in its folder are said in Activity, with why.
+    let saidLeftOut = 0;
+    if (forDevice) {
+      files.forEach((file, index) => {
+        const status = statuses[index];
+        if (status?.kind !== "unreadable" && status?.kind !== "too_long") return;
+        const said = `${file.key}|${file.version}|${JSON.stringify(choice)}`;
+        if (reported.current.has(said)) return;
+        reported.current.add(said);
+        const folder = deviceFolderOf(file.folder);
+        const why = status.kind === "too_long" ? status.why : `It can’t be read. ${status.why}`;
+        leaveOut(
+          { url: file.key, title: file.name, thumbnail: "video" in status ? status.video.thumbnail : null },
+          choice,
+          {
+            kind: status.kind === "too_long" ? "too_long" : "unsupported",
+            message: folder ? `Left out of ${folder}. ${why}` : `Left out. ${why}`,
+            details: null,
+            sign_in: null,
+          },
+        );
+        saidLeftOut += 1;
+      });
     }
     setSelected(new Set());
-    setAdded({ count: chosen.length, copies: false });
+    setAdded({ count: chosen.length, copies: false, leftOut: saidLeftOut });
     openPanel("downloads");
   };
 
@@ -324,6 +395,8 @@ export function FilesPane({ intake }: { intake: Intake }) {
               {[
                 formatBytes(originals),
                 leftOut > 0 && `${leftOut} with nothing to do`,
+                copies > 0 && `${copies} already ${copies === 1 ? "plays" : "play"} there`,
+                there > 0 && `${there} already in ${deviceFolders.length === 1 ? deviceFolders[0]?.folder_name : "its folder"}`,
                 tooLong > 0 && `${tooLong} too long for this limit`,
                 unreadable > 0 && `${unreadable} can’t be read`,
                 intake.left_out > 0 && `${intake.left_out} not video or sound, left out`,
@@ -504,10 +577,14 @@ export function FilesPane({ intake }: { intake: Intake }) {
                 )}
               </AnimatePresence>
             </div>
-            <p className="px-1 text-[13px] text-pretty text-muted-foreground">
-              Each file is planned from what it holds, and what is made goes beside it. Files that already are what you
-              chose are left as they are.
-            </p>
+            {forDevice ? (
+              <DeviceNote folders={deviceFolders} there={there} adding={copies + ready} />
+            ) : (
+              <p className="px-1 text-[13px] text-pretty text-muted-foreground">
+                Each file is planned from what it holds, and what is made goes beside it. Files that already are what
+                you chose are left as they are.
+              </p>
+            )}
           </motion.div>
         )}
       </AnimatePresence>
@@ -530,18 +607,20 @@ export function FilesPane({ intake }: { intake: Intake }) {
               ? `Reading their tracks… ${chosen.length - waiting} of ${chosen.length}`
               : `Save ${chosen.length} ${chosen.length === 1 ? "copy" : "copies"}`
           : chosen.length === 0
-            ? tooLong > 0 && files.every((_, index) => !selectable(index))
+            ? tooLong > 0 && there === 0 && files.every((_, index) => !selectable(index))
               ? "Too long for this limit"
-              : "Select files to convert"
+              : there > 0 && files.every((_, index) => !selectable(index))
+                ? "Nothing more to add to its folder"
+                : "Select files to convert"
             : waiting > 0
               ? `Reading the files… ${chosen.length - waiting} of ${chosen.length}`
-              : `Convert ${chosen.length} ${chosen.length === 1 ? "file" : "files"}`}
+              : convertLabel(chosen.length - chosenCopies, chosenCopies)}
       </Button>
       {added.count > 0 && (
         <p role="status" className="text-center text-[13px] text-muted-foreground">
           Started {added.count}{" "}
-          {added.copies ? (added.count === 1 ? "copy" : "copies") : added.count === 1 ? "file" : "files"}. Follow them
-          in{" "}
+          {added.copies ? (added.count === 1 ? "copy" : "copies") : added.count === 1 ? "file" : "files"}
+          {added.leftOut > 0 && `, ${added.leftOut} left out`}. Follow them in{" "}
           <button
             type="button"
             onClick={() => openPanel("downloads")}
@@ -553,6 +632,72 @@ export function FilesPane({ intake }: { intake: Intake }) {
         </p>
       )}
     </>
+  );
+}
+
+/** "Convert 10 files", "Convert 10 and copy 3", "Copy 3 files". */
+function convertLabel(converts: number, copies: number): string {
+  const files = (count: number) => `${count} ${count === 1 ? "file" : "files"}`;
+  if (copies === 0) return `Convert ${files(converts)}`;
+  if (converts === 0) return `Copy ${files(copies)}`;
+  return `Convert ${converts} and copy ${copies}`;
+}
+
+/**
+ * What a batch for a device makes, said before it starts: one folder beside
+ * the files' own, with everything that plays there; and, if it is already
+ * there, that what it holds stays.
+ */
+function DeviceNote({ folders, there, adding }: { folders: DeviceOutput[]; there: number; adding: number }) {
+  const [first] = folders;
+  if (!first) return null;
+  const existing = folders.filter((folder) => folder.folder_exists);
+  return (
+    <div className="space-y-1.5 px-1 text-[13px] text-pretty text-muted-foreground">
+      <p className="flex items-start gap-2">
+        <FolderOutput className="mt-0.5 size-3.5 shrink-0 text-primary" />
+        <span>
+          {folders.length === 1 ? (
+            <>
+              Everything goes together in <Name>{first.folder_name}</Name>, beside the files’ folder:
+            </>
+          ) : (
+            <>
+              Everything goes together in a folder beside each of the {folders.length} folders, such as{" "}
+              <Name>{first.folder_name}</Name>:
+            </>
+          )}{" "}
+          the files that need it are converted, and those that already play there are copied as they are. The originals
+          stay where they are. Files that can’t be read or can’t meet the limit are left out, and said in Activity.
+        </span>
+      </p>
+      {existing.length > 0 && (
+        <p className="flex items-start gap-2">
+          <Info className="mt-0.5 size-3.5 shrink-0 text-subtle-foreground" />
+          <span>
+            {existing.length === 1 && folders.length === 1 ? (
+              <>
+                <Name>{first.folder_name}</Name> is already there
+              </>
+            ) : (
+              `${existing.length} of these folders are already there`
+            )}
+            : nothing in it is replaced.
+            {there > 0
+              ? ` ${there === 1 ? "The file it already has is" : `The ${there} files it already has are`} left out${adding > 0 ? ", and the others are added beside them." : "."}`
+              : " These files are added beside what it holds."}
+          </span>
+        </p>
+      )}
+    </div>
+  );
+}
+
+function Name({ children }: { children: ReactNode }) {
+  return (
+    <span data-selectable className="font-medium text-foreground">
+      {children}
+    </span>
   );
 }
 
@@ -747,6 +892,30 @@ function Badge({ status }: { status: Status }) {
           <span className="flex shrink-0 items-center gap-1 rounded-md bg-success/12 px-1.5 py-0.5 text-[11px] font-medium text-success">
             <Check className="size-3" strokeWidth={2.5} />
             {shortReason(status.why)}
+          </span>
+        </Hint>
+      );
+    case "copy":
+      return (
+        <Hint
+          label={`${status.why.replace(/ Nothing to convert\.$/, "")} It’s copied into ${status.plan.device?.folder_name ?? "its folder"} as it is.`}
+          className="max-w-64 text-pretty"
+        >
+          <span className="flex shrink-0 items-center gap-1 rounded-md bg-success/12 px-1.5 py-0.5 text-[11px] font-medium text-success">
+            <Copy className="size-3" strokeWidth={2.5} />
+            Copied as it is
+          </span>
+        </Hint>
+      );
+    case "there":
+      return (
+        <Hint
+          label={`${status.plan.device?.folder_name} already has ${status.plan.device?.name}. It’s kept as it is, and this file is left out.`}
+          className="max-w-64 text-pretty"
+        >
+          <span className="flex shrink-0 items-center gap-1 rounded-md bg-secondary px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+            <FolderCheck className="size-3" />
+            Already in folder
           </span>
         </Hint>
       );

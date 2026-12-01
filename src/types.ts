@@ -17,6 +17,8 @@ export type ErrorKind =
   | "setup"
   | "busy"
   | "too_long"
+  /** A batch for a device: a file of the same name is already in its folder, and is kept. */
+  | "already_there"
   | "internal";
 
 /**
@@ -616,6 +618,22 @@ export interface PlanSummary {
   measured: boolean;
   /** A file that already is what was asked for: why, and that nothing is made of it. */
   nothing: string | null;
+  /** A file on this PC, converted in a batch for a device: where it goes. Null for a choice made for no device. */
+  device: DeviceOutput | null;
+}
+
+/** Where a file of a batch for a device goes (`local::DeviceOutput`). */
+export interface DeviceOutput {
+  /** The folder, in full. */
+  folder: string;
+  /** "Season 1 (For Windows)" */
+  folder_name: string;
+  /** The folder is already there, from an earlier batch: what it holds stays. */
+  folder_exists: boolean;
+  /** "Ep 01.mp4" */
+  name: string;
+  /** A file of that name is already in the folder: it is kept, and this file left out. */
+  taken: boolean;
 }
 
 /** How a size measurement went (`sizing::Measure`). */
@@ -729,7 +747,9 @@ export type Stage =
   /** The recording ended and is being made into its file. */
   | "finalizing"
   /** The tracks of an MKV that were chosen are being copied into a new file. */
-  | "copying_tracks";
+  | "copying_tracks"
+  /** A file that already plays on a batch's device is copied as it is into its folder. */
+  | "copying";
 
 export interface Progress {
   stage: Stage;
@@ -780,6 +800,8 @@ export interface DownloadRequest {
   record: RecordRequest | null;
   /** An MKV on this PC: keep these of its tracks instead of converting it. */
   tracks: TrackEdit | null;
+  /** A file on this PC in a batch for a device: it goes in the batch's folder, copied as it is if it already plays there. */
+  device: boolean;
 }
 
 export interface RecordRequest {

@@ -3,6 +3,7 @@ import {
   AudioLines,
   Check,
   CircleAlert,
+  CircleMinus,
   FileX,
   FolderOpen,
   HardDrive,
@@ -37,7 +38,15 @@ import { useUi } from "@/stores/ui";
 import type { FilePresence, Stage } from "@/types";
 
 /** Where each status sits in the list: what is happening now on top, history below. */
-const STATUS_ORDER: Record<Download["status"], number> = { running: 0, queued: 1, paused: 2, failed: 3, finished: 4 };
+const STATUS_ORDER: Record<Download["status"], number> = {
+  running: 0,
+  queued: 1,
+  paused: 2,
+  failed: 3,
+  // With the finished files of its batch, which it was started beside.
+  left_out: 4,
+  finished: 4,
+};
 
 /**
  * The download queue: everything started this session. Running downloads
@@ -62,7 +71,7 @@ export function QueueSheet() {
       return a.download.status === "queued" || a.download.status === "running" ? a.index - b.index : b.index - a.index;
     })
     .map((entry) => entry.download);
-  const hasFinished = downloads.some((download) => download.status === "finished");
+  const hasFinished = downloads.some((download) => download.status === "finished" || download.status === "left_out");
   // Whether each finished file is still there, asked whenever the panel opens or Siphon comes back to the front.
   const paths = downloads.flatMap((download) => (download.status === "finished" && download.path ? [download.path] : []));
   const presence = useFilePresence(paths, { enabled: open, focus: true });
@@ -149,8 +158,12 @@ function QueueItem({ download, presence }: { download: Download; presence: FileP
         ) : (
           !missing && (
             <div className="grid size-full place-items-center text-subtle-foreground">
-              {/* A file on this PC without a picture is a sound file. */}
-              {isFileKey(download.url) ? <AudioLines className="size-3.5" /> : <ImageOff className="size-3.5" />}
+              {/* A file on this PC without a picture is a sound file, unless it couldn't be read. */}
+              {isFileKey(download.url) && status !== "left_out" ? (
+                <AudioLines className="size-3.5" />
+              ) : (
+                <ImageOff className="size-3.5" />
+              )}
             </div>
           )
         )}
@@ -194,6 +207,12 @@ function QueueItem({ download, presence }: { download: Download; presence: FileP
             <p className="mt-0.5 line-clamp-3 text-xs text-destructive">
               <CircleAlert className="mr-1 inline size-3 align-[-1.5px]" />
               {download.error?.message ?? "Failed"}
+            </p>
+          ) : status === "left_out" ? (
+            // Amber, not red: nothing went wrong, the file was left out on purpose, and why.
+            <p className="mt-0.5 line-clamp-3 text-xs text-muted-foreground">
+              <CircleMinus className="mr-1 inline size-3 align-[-1.5px] text-caution-foreground" />
+              {download.error?.message ?? "Left out"}
             </p>
           ) : (
             // One line of pieces, most important first: a piece that doesn't fit wraps
@@ -295,11 +314,14 @@ function QueueItem({ download, presence }: { download: Download; presence: FileP
  * Siphon has none (signing in retries it by itself), the sign-in Siphon has
  * where the site's answer leaves it to the user, otherwise Try again; nothing
  * where trying again gives the same answer every time (too long for Share's
- * limit, protected by DRM): its message says what to do instead.
+ * limit, protected by DRM, a file of its name already in a batch's folder):
+ * its message says what to do instead.
  */
 function FailedAction({ download }: { download: Download }) {
   const { retry } = useDownloads.getState();
-  if (download.error?.kind === "too_long" || download.error?.kind === "drm") return null;
+  if (download.error?.kind === "too_long" || download.error?.kind === "drm" || download.error?.kind === "already_there") {
+    return null;
+  }
   const need = download.error?.sign_in;
   const likely = need && (need.chance === "needed" || need.chance === "maybe");
   if (need && likely && (!need.signed_in || (need.refused && need.chance === "needed"))) {
@@ -343,6 +365,7 @@ const SHORT_STAGES: Record<Stage, string | null> = {
   reconnecting: "Stream paused",
   finalizing: "Finishing",
   copying_tracks: "Copying tracks",
+  copying: "Copying",
 };
 
 const percent = (download: Download) => formatPercent(download.progress.fraction);
@@ -495,8 +518,8 @@ function fullStatus(download: Download): string {
           clip,
           download.note,
         ]
-      : status === "failed"
-        ? [download.error?.message ?? "Failed"]
+      : status === "failed" || status === "left_out"
+        ? [download.error?.message ?? (status === "failed" ? "Failed" : "Left out")]
         : status === "paused"
           ? [download.record ? "Stopped waiting for the stream" : "Paused", !download.record && percent(download), clip]
           : download.record && isLive(progress.stage)
