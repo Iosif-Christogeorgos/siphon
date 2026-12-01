@@ -618,7 +618,7 @@ impl DownloadManager {
                             manager
                                 .run_file(&job(), original, &request.choice, request.trim, request.device)
                                 .await
-                        },
+                        }
                     };
                     if let Err(error) = &outcome {
                         if error.kind != ErrorKind::Cancelled {

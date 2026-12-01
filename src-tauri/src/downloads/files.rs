@@ -118,7 +118,9 @@ impl DownloadManager {
             return Err(AppError::new(ErrorKind::TooLong, reason.clone()));
         }
         let device = if device {
-            original.folder().and_then(|folder| local::device_folder(folder, choice))
+            original
+                .folder()
+                .and_then(|folder| local::device_folder(folder, choice))
         } else {
             None
         };
@@ -532,7 +534,17 @@ impl DownloadManager {
             },
         };
         let made = self
-            .convert_into(job, original, file, choice, recipe, trim, device.is_some(), &place.folder, &mut tracker)
+            .convert_into(
+                job,
+                original,
+                file,
+                choice,
+                recipe,
+                trim,
+                device.is_some(),
+                &place.folder,
+                &mut tracker,
+            )
             .await;
         if made.is_err() {
             place.take_back().await;
@@ -567,7 +579,11 @@ impl DownloadManager {
             }
         }
         let output = if device {
-            self.device_claim(folder, &local::device_name(&original.name(), Some(recipe.container.ext())), job.id)?
+            self.device_claim(
+                folder,
+                &local::device_name(&original.name(), Some(recipe.container.ext())),
+                job.id,
+            )?
         } else {
             let name = local::output_name(&original.stem(), choice, recipe, trim);
             self.unique_output(folder.join(name), job.id)
