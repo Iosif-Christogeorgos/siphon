@@ -273,7 +273,7 @@ fn audio_format(codec: AudioCodec) -> &'static str {
         AudioCodec::Vorbis => "vorbis",
         AudioCodec::Flac => "flac",
         AudioCodec::Pcm => "wav",
-        AudioCodec::Aac | AudioCodec::Ac3 | AudioCodec::Other => "m4a",
+        AudioCodec::Aac | AudioCodec::Ac3 | AudioCodec::Apac | AudioCodec::Other => "m4a",
     }
 }
 

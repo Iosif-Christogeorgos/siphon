@@ -17,6 +17,7 @@ export const AUDIO_CODEC_LABELS: Record<AudioCodec, string> = {
   flac: "FLAC",
   ac3: "Dolby Digital",
   pcm: "WAV (uncompressed)",
+  apac: "Apple spatial audio",
   other: "Audio",
 };
 

@@ -1059,6 +1059,8 @@ struct Planner<'a> {
     trim: Option<Trim>,
     source_fraction: f64,
     caps: &'a Capabilities,
+    /// A file on this PC, not a download.
+    on_this_pc: bool,
 }
 
 impl<'a> Planner<'a> {
@@ -1096,6 +1098,7 @@ impl<'a> Planner<'a> {
                 _ => 1.0,
             },
             caps,
+            on_this_pc: info.file.is_some(),
         }
     }
 

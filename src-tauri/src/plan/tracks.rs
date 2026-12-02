@@ -184,15 +184,37 @@ pub(super) fn keep(recipe: &mut Recipe, file: &FileTracks, choice: &Choice, caps
 
     if recipe.audio_codec().is_some() {
         let (accepted, fallback) = sound_rule(recipe, choice, caps, picture);
+        let copied = |codec: AudioCodec| accepted.contains(&codec) && container.holds_audio(codec);
+        // One FFmpeg can't decode (an iPhone's spatial audio) is copied or left
+        // out: until 2026-12-02 it was converted, and the conversion failed at once.
+        let spatial = file
+            .sounds
+            .iter()
+            .filter(|sound| sound.track != file.main && !sound.codec.decodable() && !copied(sound.codec))
+            .count();
+        if spatial > 0 {
+            let which = if spatial == 1 {
+                "Its spatial audio track is".to_string()
+            } else {
+                format!("Its {spatial} spatial audio tracks are")
+            };
+            recipe.hints.push(warning(
+                "Spatial audio left out",
+                format!(
+                    "{which} left out: Apple's spatial audio plays only on Apple's devices, and can't be converted. Its ordinary sound is kept."
+                ),
+            ));
+        }
         recipe.tracks.sounds = file
             .sounds
             .iter()
             .filter(|sound| sound.track != file.main)
+            .filter(|sound| sound.codec.decodable() || copied(sound.codec))
             .map(|sound| KeptSound {
                 track: sound.track,
                 source: sound.codec,
                 source_kbps: sound.kbps,
-                action: if accepted.contains(&sound.codec) && container.holds_audio(sound.codec) {
+                action: if copied(sound.codec) {
                     AudioAction::Copy
                 } else {
                     AudioAction::encode(fallback, Some(lossy_target_kbps(sound.kbps)))
@@ -318,7 +340,7 @@ mod tests {
     use super::*;
     use crate::local::LocalFile;
     use crate::plan::registry::{MusicFormat, TargetId};
-    use crate::plan::{plan, Badge, HintLevel, ManualOptions, PresetChoice, Trim};
+    use crate::plan::{plan, Badge, HintLevel, ManualOptions, PresetChoice, Trim, VideoAction};
     use crate::ytdlp::metadata::{Format, FormatKind, VideoInfo};
 
     /// An OBS recording or a film: H.264 with its main sound (AAC) the
@@ -472,6 +494,72 @@ mod tests {
             described(&windows.tracks).as_deref(),
             Some("Keeps all 3 sound tracks (1 converted to AAC).")
         );
+    }
+
+    /// An iPhone's video: 4K HEVC at 120 frames a second (slow motion), its
+    /// stereo AAC first, and its spatial audio (APAC) beside it.
+    fn iphone(ext: &str) -> VideoInfo {
+        let mut video = film(ext, &[]);
+        let format = &mut video.formats[0];
+        format.vcodec = Some("hevc".into());
+        format.width = Some(3840);
+        format.height = Some(2160);
+        format.fps = Some(120.0);
+        format.video_codec = Some(VideoCodec::of(format));
+        let file = video.file.as_mut().unwrap();
+        file.tracks.main = 0;
+        file.tracks.sounds = vec![
+            FileSound {
+                track: 0,
+                codec: AudioCodec::Aac,
+                kbps: Some(160.0),
+            },
+            FileSound {
+                track: 1,
+                codec: AudioCodec::Apac,
+                kbps: Some(500.0),
+            },
+        ];
+        video
+    }
+
+    #[test]
+    fn an_iphone_video_plays_on_iphone_as_it_is() {
+        let mov = iphone("mov");
+        let apple = preset(TargetId::Apple);
+        let recipe = planned(&mov, &apple);
+        assert_eq!(recipe.container, Container::Mov);
+        assert_eq!(
+            recipe.video.as_ref().map(|video| &video.action),
+            Some(&VideoAction::Copy)
+        );
+        assert_eq!(recipe.tracks.sounds[0].action, AudioAction::Copy);
+        assert!(crate::local::nothing_to_do(&mov, &apple, &recipe).is_some());
+        // In an MP4, the spatial audio goes in as it is too.
+        let mp4 = planned(&iphone("mp4"), &apple);
+        assert_eq!(mp4.container, Container::Mp4);
+        assert_eq!(mp4.tracks.sounds[0].action, AudioAction::Copy);
+        assert!(warnings(&mp4).is_empty());
+    }
+
+    #[test]
+    fn spatial_audio_is_left_out_where_it_doesnt_play_never_converted() {
+        let mov = iphone("mov");
+        let windows = planned(&mov, &preset(TargetId::Windows));
+        assert!(windows.tracks.sounds.is_empty());
+        assert!(!windows.encodes_audio());
+        assert_eq!(
+            warnings(&windows),
+            ["Its spatial audio track is left out: Apple's spatial audio plays only on Apple's devices, and can't be converted. Its ordinary sound is kept."]
+        );
+        // An MKV has no room for it either.
+        let mkv = Choice::Custom(ManualOptions {
+            container: Some(Container::Mkv),
+            ..Default::default()
+        });
+        let custom = planned(&mov, &mkv);
+        assert!(custom.tracks.sounds.is_empty());
+        assert_eq!(warnings(&custom).len(), 1);
     }
 
     #[test]

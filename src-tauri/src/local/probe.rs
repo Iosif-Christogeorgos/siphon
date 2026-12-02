@@ -110,9 +110,14 @@ impl Probe {
             .collect();
         // The main sound: the track marked to play first, or the first. A
         // conversion takes it by its place among the sound tracks (`0:a:N`).
+        // Never one FFmpeg can't decode (an iPhone's spatial audio), while
+        // there is another: the main sound may have to be converted.
+        let decodable =
+            |stream: &&Value| AudioCodec::named(stream["codec_name"].as_str().unwrap_or_default()).decodable();
         let main = sounds
             .iter()
-            .position(|stream| stream["disposition"]["default"].as_i64() == Some(1))
+            .position(|stream| stream["disposition"]["default"].as_i64() == Some(1) && decodable(stream))
+            .or_else(|| sounds.iter().position(decodable))
             .unwrap_or(0);
         probe.tracks = FileTracks {
             main,
@@ -607,6 +612,11 @@ mod tests {
         // None marked: the first.
         let unmarked = FILM.replace(r#""default": 1"#, r#""default": 0"#);
         assert_eq!(Probe::parse(&unmarked).unwrap().tracks.main, 0);
+        // Never a track FFmpeg can't decode, even marked: an iPhone's spatial audio.
+        let spatial = FILM.replacen(r#""codec_name": "aac""#, r#""codec_name": "apple_apac""#, 2);
+        let spatial = Probe::parse(&spatial).unwrap();
+        assert_eq!(spatial.tracks.sounds[1].codec, AudioCodec::Apac);
+        assert_eq!(spatial.tracks.main, 2);
     }
 
     #[test]

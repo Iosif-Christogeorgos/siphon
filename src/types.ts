@@ -485,7 +485,7 @@ export type TargetId = string;
 export type TierId = string;
 
 export type VideoCodec = "h264" | "hevc" | "vp9" | "av1" | "vp8" | "other";
-export type AudioCodec = "aac" | "opus" | "mp3" | "vorbis" | "flac" | "ac3" | "pcm" | "other";
+export type AudioCodec = "aac" | "opus" | "mp3" | "vorbis" | "flac" | "ac3" | "pcm" | "apac" | "other";
 export type Container =
   | "mp4"
   | "mkv"

@@ -633,7 +633,10 @@ pub(crate) fn audio_encode_args(codec: AudioCodec, bitrate_kbps: Option<u32>, st
         AudioCodec::Flac => vec!["-c:a".into(), "flac".into()],
         AudioCodec::Pcm => vec!["-c:a".into(), "pcm_s16le".into()],
         AudioCodec::Ac3 => vec!["-c:a".into(), "ac3".into(), "-b:a".into(), bitrate(448)],
-        AudioCodec::Aac | AudioCodec::Other => vec!["-c:a".into(), "aac".into(), "-b:a".into(), bitrate(192)],
+        // Never asked of it: nothing encodes to Apple spatial audio.
+        AudioCodec::Aac | AudioCodec::Apac | AudioCodec::Other => {
+            vec!["-c:a".into(), "aac".into(), "-b:a".into(), bitrate(192)]
+        }
     };
     if stereo {
         args.extend(["-ac".into(), "2".into()]);

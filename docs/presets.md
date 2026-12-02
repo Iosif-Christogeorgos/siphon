@@ -25,7 +25,7 @@ The quality choice offers **Best** and the resolutions the video really has (no 
 | Target | Copied as-is | Container | Converted to |
 | --- | --- | --- | --- |
 | Windows | H.264 with AAC; VP9, AV1 or HEVC only if this PC has Microsoft's extension for it | MP4 (WebM for VP9) | H.264 (HEVC above 1080p if the HEVC extension is installed) |
-| Apple | HEVC, H.264 with AAC | MP4 | HEVC tagged `hvc1` on the GPU; H.264 on the GPU if it has no HEVC encoder |
+| Apple | HEVC, H.264 with AAC (and Apple's spatial audio, APAC) | MP4; an iPhone's own MOV stays a MOV | HEVC tagged `hvc1` on the GPU; H.264 on the GPU if it has no HEVC encoder |
 | Android | H.264, HEVC, VP9 with AAC | MP4 | H.264 up to 1080p, HEVC above |
 | TV | H.264, HEVC with AAC | MP4 | H.264 up to 1080p, HEVC above |
 

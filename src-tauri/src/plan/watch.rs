@@ -32,6 +32,9 @@ const fn native(video: VideoCodec, container: Container, audio: &'static [AudioC
 }
 
 const AAC: &[AudioCodec] = &[AudioCodec::Aac, AudioCodec::Ac3];
+/// Apple's devices also play their own spatial audio (APAC), the second
+/// sound track an iPhone records beside its stereo one.
+const APPLE: &[AudioCodec] = &[AudioCodec::Aac, AudioCodec::Ac3, AudioCodec::Apac];
 
 /// What a device plays, in order of preference, given what is installed.
 fn natives(target: TargetId, caps: &Capabilities) -> Vec<Native> {
@@ -63,7 +66,7 @@ fn natives(target: TargetId, caps: &Capabilities) -> Vec<Native> {
         }
         // Photos and QuickTime take H.264 and HEVC with AAC in MP4. Whether
         // Photos imports AV1 couldn't be confirmed, so AV1 is converted.
-        TargetId::Apple => vec![native(Hevc, Container::Mp4, AAC), native(H264, Container::Mp4, AAC)],
+        TargetId::Apple => vec![native(Hevc, Container::Mp4, APPLE), native(H264, Container::Mp4, APPLE)],
         // Hardware H.264, HEVC and VP9 decoders are on nearly every Android
         // phone in use; AV1 only on recent ones. AAC is the safe sound.
         TargetId::Android => vec![
@@ -156,6 +159,15 @@ impl Planner<'_> {
             Some(video) => {
                 let native = &natives[native_of(&video).expect("filtered on it")];
                 recipe.container = native.container;
+                // An iPhone's own video, a MOV, stays one: its devices play it as it is,
+                // spatial audio and all, and it needs nothing done (`local::nothing_to_do`).
+                if target.id == TargetId::Apple
+                    && self.on_this_pc
+                    && video.format.ext == "mov"
+                    && Container::Mov.holds_video(video.codec)
+                {
+                    recipe.container = Container::Mov;
+                }
                 // Sound that can't be copied becomes what this file type plays:
                 // AAC can't go in a WebM. (YouTube offers Opus beside VP9, but a
                 // live stream recorded from the start has only AAC.)

@@ -73,6 +73,10 @@ pub enum AudioCodec {
     Ac3,
     /// Uncompressed: a WAV, or the sound of a file on this PC; and an encode target (WAV, or Customize).
     Pcm,
+    /// Apple's spatial audio (APAC), a second sound track in an iPhone's
+    /// videos since 2024. FFmpeg reads it but can't decode it: it can only be
+    /// copied, into an MP4 or a MOV, or left out.
+    Apac,
     Other,
 }
 
@@ -109,6 +113,8 @@ impl AudioCodec {
             }
             // ffprobe's names for uncompressed sound: a WAV, a camera's MOV.
             c if c.starts_with("pcm_") => AudioCodec::Pcm,
+            // Not "apac", ffprobe's name for another codec altogether.
+            "apple_apac" => AudioCodec::Apac,
             _ => AudioCodec::Other,
         }
     }
@@ -122,8 +128,15 @@ impl AudioCodec {
             AudioCodec::Flac => "FLAC",
             AudioCodec::Ac3 => "Dolby Digital",
             AudioCodec::Pcm => "uncompressed PCM",
+            AudioCodec::Apac => "Apple spatial audio",
             AudioCodec::Other => "audio",
         }
+    }
+
+    /// Whether FFmpeg can decode it, so that it can be converted. One that
+    /// can't is copied where it may go and otherwise left out.
+    pub fn decodable(self) -> bool {
+        self != AudioCodec::Apac
     }
 
     /// Lossless codecs can't add detail that a lossy source already threw away.
@@ -206,10 +219,11 @@ impl Container {
     pub fn holds_audio(self, codec: AudioCodec) -> bool {
         use AudioCodec::*;
         match self {
-            Container::Mkv => true,
-            Container::Mp4 => matches!(codec, Aac | Mp3 | Opus | Ac3 | Flac),
+            // Matroska has no name for Apple's spatial audio.
+            Container::Mkv => codec != Apac,
+            Container::Mp4 => matches!(codec, Aac | Mp3 | Opus | Ac3 | Flac | Apac),
             Container::Webm => matches!(codec, Opus | Vorbis),
-            Container::Mov => matches!(codec, Aac | Pcm | Ac3),
+            Container::Mov => matches!(codec, Aac | Pcm | Ac3 | Apac),
             Container::M4a => codec == Aac,
             Container::Mp3 => codec == Mp3,
             Container::Opus => codec == Opus,
