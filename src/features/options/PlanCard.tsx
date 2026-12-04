@@ -7,7 +7,7 @@ import {
   useSpring,
   useTransform,
 } from "motion/react";
-import { type ReactNode, useEffect } from "react";
+import { createElement, type ReactNode, useEffect } from "react";
 import { Button } from "@/components/ui/button";
 import { Hint } from "@/components/ui/tooltip";
 import { formatBytes, formatBytesRange } from "@/lib/format";
@@ -26,12 +26,11 @@ const BADGES: Record<Badge, { label: string; accent: boolean }> = {
 };
 
 /** The card's icon: the target picked in the preset (Windows, Discord…), or Customize's sliders. */
-function usePlanIcon() {
+function usePlanIcon(): ReactNode {
   const registry = useRegistry();
   const choices = useChoices((state) => state.choices);
-  if (!registry || !choices || choices.active.kind !== "preset") return SlidersHorizontal;
-  const target = currentTarget(registry, choices);
-  return target ? iconFor(target.icon) : SlidersHorizontal;
+  const target = registry && choices?.active.kind === "preset" ? currentTarget(registry, choices) : undefined;
+  return createElement(target ? iconFor(target.icon) : SlidersHorizontal, { className: "size-4" });
 }
 
 /** 42 → "~42 s", 150 → "~3 min", 4000 → "~1 h 7 min". */
@@ -69,7 +68,7 @@ export function PlanCard({
   /** The size is being measured on the video, for a closer figure. */
   measuring?: boolean;
 }) {
-  const Icon = usePlanIcon();
+  const icon = usePlanIcon();
   if (!plan) {
     return (
       <div aria-hidden className="flex gap-3 px-1">
@@ -122,7 +121,7 @@ export function PlanCard({
     <div className="space-y-2.5 py-1.5">
       <div className="flex items-center gap-3 px-1">
         <div className="grid size-9 shrink-0 place-items-center rounded-xl bg-primary-soft text-primary">
-          <Icon className="size-4" />
+          {icon}
         </div>
 
         <div className="min-w-0 flex-1">
