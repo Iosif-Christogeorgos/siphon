@@ -22,6 +22,7 @@ function TooltipProvider({
 
 function TooltipContent({
   className,
+  children,
   sideOffset = 6,
   ...props
 }: React.ComponentProps<typeof TooltipPrimitive.Content>) {
@@ -35,8 +36,45 @@ function TooltipContent({
           className,
         )}
         {...props}
-      />
+      >
+        <HugLines>{children}</HugLines>
+      </TooltipPrimitive.Content>
     </TooltipPrimitive.Portal>
+  );
+}
+
+/**
+ * Wrapped text leaves its box at the full max width, with empty space after the
+ * longest line. Once laid out, this narrows the box to that longest line.
+ */
+function HugLines({ children }: { children: React.ReactNode }) {
+  const ref = React.useRef<HTMLSpanElement>(null);
+  React.useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.style.width = "";
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const lines = new Map<number, { left: number; right: number }>();
+    for (const rect of range.getClientRects()) {
+      if (rect.width === 0) continue;
+      const top = Math.round(rect.top);
+      const line = lines.get(top);
+      if (line) {
+        line.left = Math.min(line.left, rect.left);
+        line.right = Math.max(line.right, rect.right);
+      } else lines.set(top, { left: rect.left, right: rect.right });
+    }
+    if (lines.size < 2) return;
+    // The opening zoom scales what the rects report; offsetWidth is unscaled.
+    const scale = el.getBoundingClientRect().width / el.offsetWidth || 1;
+    const widest = Math.max(...[...lines.values()].map((l) => l.right - l.left));
+    el.style.width = `${Math.ceil(widest / scale)}px`;
+  });
+  return (
+    <span ref={ref} className="block">
+      {children}
+    </span>
   );
 }
 
