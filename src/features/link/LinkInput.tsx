@@ -157,7 +157,7 @@ export function LinkInput({ url, file, loading, onSubmit, onClear, onBrowse }: L
             </Adornment>
           ) : (
             <Adornment key="paste">
-              <Hint label="Convert video or sound files on this PC">
+              <Hint label="Open files on this PC to convert, edit tracks or sync subtitles">
                 <button
                   type="button"
                   onClick={onBrowse}
