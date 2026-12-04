@@ -1,4 +1,4 @@
-import { Check, Clock, Info, RefreshCw, Scissors, Shrink, SlidersHorizontal, TriangleAlert, Zap } from "lucide-react";
+import { Check, Clock, Info, Scissors, SlidersHorizontal, TriangleAlert } from "lucide-react";
 import {
   AnimatePresence,
   motion,
@@ -11,17 +11,28 @@ import { type ReactNode, useEffect } from "react";
 import { Button } from "@/components/ui/button";
 import { Hint } from "@/components/ui/tooltip";
 import { formatBytes, formatBytesRange } from "@/lib/format";
+import { iconFor } from "@/lib/icons";
 import { spring } from "@/lib/motion";
 import { cn } from "@/lib/utils";
+import { currentTarget, useChoices, useRegistry } from "@/stores/choices";
 import type { Badge, LiveStatus, PlanSummary } from "@/types";
 import { NoticeStack } from "./NoticeStack";
 
-const BADGES: Record<Badge, { icon: typeof Zap; label: string; accent: boolean }> = {
-  lossless: { icon: Zap, label: "No quality loss", accent: true },
-  converts: { icon: RefreshCw, label: "Converts", accent: false },
-  size_optimized: { icon: Shrink, label: "Size-optimized", accent: true },
-  may_not_play: { icon: TriangleAlert, label: "May not play everywhere", accent: false },
+const BADGES: Record<Badge, { label: string; accent: boolean }> = {
+  lossless: { label: "No quality loss", accent: true },
+  converts: { label: "Converts", accent: false },
+  size_optimized: { label: "Size-optimized", accent: true },
+  may_not_play: { label: "May not play everywhere", accent: false },
 };
+
+/** The card's icon: the target picked in the preset (Windows, Discord…), or Customize's sliders. */
+function usePlanIcon() {
+  const registry = useRegistry();
+  const choices = useChoices((state) => state.choices);
+  if (!registry || !choices || choices.active.kind !== "preset") return SlidersHorizontal;
+  const target = currentTarget(registry, choices);
+  return target ? iconFor(target.icon) : SlidersHorizontal;
+}
 
 /** 42 → "~42 s", 150 → "~3 min", 4000 → "~1 h 7 min". */
 export function formatConvertTime(seconds: number): string {
@@ -58,6 +69,7 @@ export function PlanCard({
   /** The size is being measured on the video, for a closer figure. */
   measuring?: boolean;
 }) {
+  const Icon = usePlanIcon();
   if (!plan) {
     return (
       <div aria-hidden className="flex gap-3 px-1">
@@ -99,7 +111,6 @@ export function PlanCard({
   }
 
   const badge = BADGES[plan.badge];
-  const Icon = badge.icon;
   // How long converting (or, for a copied clip, cutting) takes. Share's badge says enough on its own.
   const time =
     plan.convert_seconds !== null && plan.badge !== "size_optimized" ? formatConvertTime(plan.convert_seconds) : null;
@@ -110,12 +121,7 @@ export function PlanCard({
   return (
     <div className="space-y-2.5 py-1.5">
       <div className="flex items-center gap-3 px-1">
-        <div
-          className={cn(
-            "grid size-9 shrink-0 place-items-center rounded-xl",
-            badge.accent ? "bg-primary-soft text-primary" : "bg-secondary text-muted-foreground",
-          )}
-        >
+        <div className="grid size-9 shrink-0 place-items-center rounded-xl bg-primary-soft text-primary">
           <Icon className="size-4" />
         </div>
 
