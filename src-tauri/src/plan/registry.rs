@@ -323,14 +323,14 @@ impl Group {
 
     fn info(self) -> GroupInfo {
         let (label, icon, description) = match self {
-            Group::Watch => ("Watch", "play", "The best version that plays on the device, as it is."),
-            Group::Audio => ("Audio", "headphones", "Just the sound."),
+            Group::Watch => ("Watch", "play", "Best quality that plays on your device."),
+            Group::Audio => ("Audio", "headphones", "Sound only."),
             Group::Max => (
                 "Max quality",
                 "gem",
-                "The best streams exactly as the site has them. Not every device plays them.",
+                "Exactly as the site has it. May not play everywhere.",
             ),
-            Group::Share => ("Share", "send", "The best quality that fits under an upload limit."),
+            Group::Share => ("Share", "send", "Best quality that fits an upload limit."),
         };
         GroupInfo {
             id: self,
