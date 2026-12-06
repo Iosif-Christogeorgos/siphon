@@ -133,8 +133,8 @@ export function LinkInput({ url, file, loading, onSubmit, onClear, onBrowse }: L
             setInvalid(false);
           }}
           onPaste={handlePaste}
-          placeholder="Paste a video link"
-          aria-label="Video link"
+          placeholder="Paste a link or drop a file"
+          aria-label="Link"
           aria-invalid={invalid}
           spellCheck={false}
           autoComplete="off"
