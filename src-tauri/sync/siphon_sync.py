@@ -2,7 +2,8 @@
 # Siphon runs it in its own private Python (see src-tauri/src/subsync/mod.rs and docs/subtitle-sync.md).
 #
 #   python siphon_sync.py setup --models DIR
-#       Downloads the three models into DIR, at pinned revisions, and stores the meaning model at half size.
+#       Downloads the two models into DIR, at pinned revisions, and stores the meaning model at half size.
+#       Models an older install downloaded and this one doesn't use are deleted.
 #   python siphon_sync.py run --models DIR --video FILM --stream N [--language eng] --subs FILE.srt|.ass
 #                             [--charset CP1253] --out OUT.srt|.ass
 #       Syncs the subtitles to the speech and writes OUT (UTF-8), SRT as SRT and ASS or SSA as ASS or SSA.
@@ -16,7 +17,7 @@
 # How a sync works:
 #   1. The dialogue is pulled out of the film (its centre channel, where films put speech).
 #   2. A voice detector (Silero VAD) finds where someone speaks, 32 stretches of the film at once.
-#   3. Qwen3-ASR writes down what is said, and Qwen3-ForcedAligner times every word.
+#   3. Cohere Transcribe 2 Nano writes down what is said and times every word.
 #   4. The words are cut into short phrases at pauses and punctuation.
 #   5. A rough whole-film fit (speech against lines on screen, by FFT, with frame-rate ratios and a slow
 #      drift) says roughly where each line belongs.
@@ -33,60 +34,70 @@ import sys
 import threading
 import time
 
+# transformers fetches faster code for some layers from the Hugging Face Hub as it runs, unpinned, unless
+# told not to: a sync runs only what was installed, and offline.
+os.environ.setdefault("USE_HUB_KERNELS", "0")
+
 SR = 16000
 REVISIONS = {
-    "asr": ("Qwen/Qwen3-ASR-1.7B", "7278e1e70fe206f11671096ffdd38061171dd6e5"),
-    "aligner": ("Qwen/Qwen3-ForcedAligner-0.6B", "c7cbfc2048c462b0d63a45797104fc9db3ad62b7"),
+    "speech": ("CohereLabs/cohere-transcribe-2.0-nano", "d99838e261282b5198596c33d7a106ca66230ff0"),
     "meaning": ("BAAI/bge-m3", "5617a9f61b028005a4858fdac845db406aefb181"),
 }
-MODELS_VERSION = 1
+MODELS_VERSION = 2
 
-# ISO 639 codes as Matroska tags them, to the names Qwen3-ASR takes.
-LANGUAGES = {
-    "en": "English", "eng": "English", "zh": "Chinese", "chi": "Chinese", "zho": "Chinese",
-    "yue": "Cantonese", "ar": "Arabic", "ara": "Arabic", "de": "German", "ger": "German", "deu": "German",
-    "fr": "French", "fre": "French", "fra": "French", "es": "Spanish", "spa": "Spanish",
-    "pt": "Portuguese", "por": "Portuguese", "id": "Indonesian", "ind": "Indonesian",
-    "it": "Italian", "ita": "Italian", "ko": "Korean", "kor": "Korean", "ru": "Russian", "rus": "Russian",
-    "th": "Thai", "tha": "Thai", "vi": "Vietnamese", "vie": "Vietnamese", "ja": "Japanese", "jpn": "Japanese",
-    "tr": "Turkish", "tur": "Turkish", "hi": "Hindi", "hin": "Hindi", "ms": "Malay", "may": "Malay",
-    "msa": "Malay", "nl": "Dutch", "dut": "Dutch", "nld": "Dutch", "sv": "Swedish", "swe": "Swedish",
-    "da": "Danish", "dan": "Danish", "fi": "Finnish", "fin": "Finnish", "pl": "Polish", "pol": "Polish",
-    "cs": "Czech", "cze": "Czech", "ces": "Czech", "fil": "Filipino", "tl": "Filipino", "tgl": "Filipino",
-    "fa": "Persian", "per": "Persian", "fas": "Persian", "el": "Greek", "gre": "Greek", "ell": "Greek",
-    "hu": "Hungarian", "hun": "Hungarian", "mk": "Macedonian", "mac": "Macedonian", "mkd": "Macedonian",
-    "ro": "Romanian", "rum": "Romanian", "ron": "Romanian",
+# The languages Cohere Transcribe 2 writes down and times, by the ISO 639 codes Matroska tags them with,
+# to the codes it takes.
+SPOKEN = {
+    "ar": "ar", "ara": "ar", "de": "de", "ger": "de", "deu": "de", "el": "el", "gre": "el", "ell": "el",
+    "en": "en", "eng": "en", "es": "es", "spa": "es", "fr": "fr", "fre": "fr", "fra": "fr",
+    "it": "it", "ita": "it", "ja": "ja", "jpn": "ja", "ko": "ko", "kor": "ko", "nl": "nl", "dut": "nl",
+    "nld": "nl", "pl": "pl", "pol": "pl", "pt": "pt", "por": "pt", "vi": "vi", "vie": "vi",
+    "zh": "zh", "chi": "zh", "zho": "zh", "cmn": "zh",
 }
-# The languages Qwen3-ForcedAligner can time words in.
-TIMED = {"Chinese", "English", "Cantonese", "French", "German", "Italian", "Japanese", "Korean", "Portuguese",
-         "Russian", "Spanish"}
+# Tags that name no language: the recogniser hears which it is.
+UNTAGGED = {"", "und", "mul", "mis", "zxx", "qaa"}
+# Other languages by name, to say which one a sound track is in.
+NAMES = {
+    "ru": "Russian", "rus": "Russian", "yue": "Cantonese", "id": "Indonesian", "ind": "Indonesian",
+    "th": "Thai", "tha": "Thai", "tr": "Turkish", "tur": "Turkish", "hi": "Hindi", "hin": "Hindi",
+    "ms": "Malay", "may": "Malay", "msa": "Malay", "sv": "Swedish", "swe": "Swedish", "da": "Danish",
+    "dan": "Danish", "fi": "Finnish", "fin": "Finnish", "cs": "Czech", "cze": "Czech", "ces": "Czech",
+    "fil": "Filipino", "tl": "Filipino", "tgl": "Filipino", "fa": "Persian", "per": "Persian", "fas": "Persian",
+    "hu": "Hungarian", "hun": "Hungarian", "mk": "Macedonian", "mac": "Macedonian", "mkd": "Macedonian",
+    "ro": "Romanian", "rum": "Romanian", "ron": "Romanian", "he": "Hebrew", "heb": "Hebrew",
+    "uk": "Ukrainian", "ukr": "Ukrainian", "bg": "Bulgarian", "bul": "Bulgarian", "hr": "Croatian",
+    "hrv": "Croatian", "sr": "Serbian", "srp": "Serbian", "sk": "Slovak", "slo": "Slovak", "slk": "Slovak",
+    "sl": "Slovenian", "slv": "Slovenian", "no": "Norwegian", "nor": "Norwegian", "nb": "Norwegian",
+    "nob": "Norwegian", "ca": "Catalan", "cat": "Catalan",
+}
 
 
-# The models loaded. The recogniser and aligner are kept between files while serving, in the PC's memory
-# while the meaning model works (`park_asr`), so the card never holds more than a single sync does: both
-# kept on the card took 16 GB of a 16 GB card by the second file. The meaning model is loaded for each file
-# (2 s).
+def speech_language(tag):
+    """The code the recogniser takes for a sound track tagged `tag`, or None to let it hear which it is."""
+    code = (tag or "").strip().lower().split("-")[0]
+    if code in UNTAGGED:
+        return None
+    if code in SPOKEN:
+        return SPOKEN[code]
+    name = NAMES.get(code)
+    raise RuntimeError(f"Siphon can't yet time words spoken in {name}." if name else
+                       f"Siphon can't yet time words spoken in this sound track's language ({tag}).")
+
+
+# The models loaded, both kept on the card between files while serving: together they take about 2 GB.
 LOADED = {}
 
 
-def load_asr(models, torch):
-    if "asr" not in LOADED:
-        from qwen_asr import Qwen3ASRModel
-        LOADED["asr"] = Qwen3ASRModel.from_pretrained(
-            os.path.join(models, "asr"), dtype=torch.bfloat16, device_map="cuda:0",
-            max_inference_batch_size=16, max_new_tokens=384,
-            forced_aligner=os.path.join(models, "aligner"),
-            forced_aligner_kwargs=dict(dtype=torch.bfloat16, device_map="cuda:0"),
-        )
-    else:
-        LOADED["asr"].model.to("cuda:0")
-        LOADED["asr"].forced_aligner.model.to("cuda:0")
-    return LOADED["asr"]
-
-
-def park_asr():
-    LOADED["asr"].model.to("cpu")
-    LOADED["asr"].forced_aligner.model.to("cpu")
+def load_speech(models, torch):
+    if "speech" not in LOADED:
+        from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
+        from transformers.utils import logging
+        logging.disable_progress_bar()
+        where = os.path.join(models, "speech")
+        processor = AutoProcessor.from_pretrained(where)
+        model = AutoModelForSpeechSeq2Seq.from_pretrained(where, dtype=torch.bfloat16).to("cuda:0").eval()
+        LOADED["speech"] = (processor, model)
+    return LOADED["speech"]
 
 
 def load_meaning(models):
@@ -120,12 +131,25 @@ def folder_bytes(path):
 
 
 def setup(models):
+    import fnmatch
+    import shutil
     from huggingface_hub import HfApi, snapshot_download
     os.makedirs(models, exist_ok=True)
+    # What an older install downloaded and this one doesn't use goes first: Qwen3-ASR and Qwen3-ForcedAligner,
+    # used until 2026-12, took 6.1 GB.
+    for name in os.listdir(models):
+        if name not in REVISIONS and name != "meaning.download":
+            path = os.path.join(models, name)
+            if os.path.isdir(path):
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                os.remove(path)
     api = HfApi()
     wanted = {
-        "asr": None,
-        "aligner": None,
+        # Only what transformers needs: not the FP8 scales for another runtime, the test recordings or the images.
+        "speech": ["model.safetensors", "config.json", "generation_config.json", "processor_config.json",
+                   "special_tokens_map.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja",
+                   "alignment_tokenizer/*"],
         # Only what sentence-transformers needs: not the ONNX copy, the ColBERT and sparse heads or the images.
         "meaning": ["pytorch_model.bin", "config.json", "tokenizer.json", "tokenizer_config.json",
                     "special_tokens_map.json", "sentencepiece.bpe.model", "modules.json",
@@ -134,18 +158,16 @@ def setup(models):
     plan = []
     for key, (repo, rev) in REVISIONS.items():
         info = api.model_info(repo, revision=rev, files_metadata=True)
-        files = [s for s in info.siblings if not s.rfilename.endswith((".md", ".gitattributes"))]
-        if wanted[key] is not None:
-            import fnmatch
-            files = [s for s in files if any(fnmatch.fnmatch(s.rfilename, p) for p in wanted[key])]
+        files = [s for s in info.siblings if any(fnmatch.fnmatch(s.rfilename, p) for p in wanted[key])]
         plan.append((key, repo, rev, [s.rfilename for s in files], sum(s.size or 0 for s in files)))
     total = sum(p[4] for p in plan)
     done = 0
     for key, repo, rev, files, size in plan:
-        target = os.path.join(models, key if key != "meaning" else "meaning.download")
-        if key != "meaning" and os.path.exists(os.path.join(target, ".complete")):
+        # A model an older install finished at the same revision is kept: the meaning model is the same.
+        if os.path.exists(os.path.join(models, key, ".complete")):
             done += size
             continue
+        target = os.path.join(models, key if key != "meaning" else "meaning.download")
         stop = threading.Event()
 
         def watch(base=done, where=target):
@@ -168,11 +190,9 @@ def setup(models):
             model.half()
             final = os.path.join(models, "meaning")
             model.save(final, safe_serialization=True)
-            import shutil
             shutil.rmtree(target, ignore_errors=True)
             open(os.path.join(final, ".complete"), "w").close()
         else:
-            import shutil
             shutil.rmtree(os.path.join(target, ".cache"), ignore_errors=True)
             open(os.path.join(target, ".complete"), "w").close()
     json.dump({"version": MODELS_VERSION}, open(os.path.join(models, "ready.json"), "w"))
@@ -459,51 +479,34 @@ def transcribe(audio, speech, models, language, torch):
             cur = [s["start"], s["end"]]
     if cur:
         chunks.append(cur)
-    model = load_asr(models, torch)
-    words, texts = [], []
+    processor, model = load_speech(models, torch)
+    words = []
     B = 16  # as tested: a different batch pads the clips differently, and the transcript can change
     for i in range(0, len(chunks), B):
         batch = chunks[i:i + B]
-        clips = [(audio[int(a * SR):int(b * SR)], SR) for a, b in batch]
-        # Room for every word of the longest clip: speech heard without a pause for over 30 s is one clip,
-        # and at 384 tokens its end was cut off. A clip that ends sooner is written down as before.
-        model.max_new_tokens = max(384, int(12 * max(b - a for a, b in batch)))
-        results = model.transcribe(audio=clips, language=[language] * len(clips), return_time_stamps=True)
-        for (a, b), r in zip(batch, results):
-            texts.append({"start": a, "end": b, "text": r.text, "language": r.language})
-            for it in (r.time_stamps or []):
-                words.append({"w": it.text, "s": round(a + it.start_time, 3), "e": round(a + it.end_time, 3)})
+        clips = [audio[int(a * SR):int(b * SR)] for a, b in batch]
+        # Speech heard without a pause for over 35 s is cut into parts at its quietest moments, each written
+        # down and timed, and joined again (`audio_chunk_index`).
+        inputs = processor.apply_transcription_request(clips, language=language).to(model.device, dtype=model.dtype)
+        with torch.inference_mode():
+            out = model.generate(**inputs, return_alignment_logits=True)
+        rows = processor.decode(out.sequences, skip_special_tokens=True)
+        timed = processor.align_word_timestamps(rows, out.alignment_logits, inputs["attention_mask"],
+                                                language=language, audio_chunk_index=inputs["audio_chunk_index"])
+        # Each word as written, its punctuation on it: "was," "abort?"
+        for (a, b), r in zip(batch, timed):
+            for w in r["chunks"]:
+                s, e = w["timestamp"]
+                words.append({"d": w["text"], "s": round(a + s, 3), "e": round(a + e, 3)})
+        del inputs, out
+        torch.cuda.empty_cache()
         progress("words", min(1.0, (i + B) / max(1, len(chunks))))
-    return words, texts
+    return words
 
 
-def heard_language(chunks):
-    """The language most words were written down in, for a sound track with no language tag."""
-    count = {}
-    for ch in chunks:
-        lang = (ch.get("language") or "").split(",")[0].strip()
-        if lang:
-            count[lang] = count.get(lang, 0) + len(ch["text"].split())
-    return max(count, key=count.get) if count else None
-
-
-def pair(lines, words, chunks, speech, models, torch, np):
+def pair(lines, words, speech, models, torch, np):
     """Steps 4-7 above. Returns each line's new start and end, and what was found."""
     G = len(lines)
-    norm = lambda x: re.sub(r"[^\w]", "", x.lower())
-    # Punctuation from the recogniser's text, put back on the timed words.
-    for ch in chunks:
-        toks = ch["text"].split()
-        ws = [w for w in words if ch["start"] - 0.01 <= w["s"] <= ch["end"] + 0.01]
-        p = 0
-        for w in ws:
-            for q in range(p, min(p + 4, len(toks))):
-                if norm(toks[q]) == norm(w["w"]):
-                    w["d"] = toks[q]
-                    p = q + 1
-                    break
-    for w in words:
-        w.setdefault("d", w["w"])
 
     # Words the aligner stacked on one instant (or gave no length) are re-timed from the words around them:
     # forward from where it put them if someone speaks there, else just before the next word it placed.
@@ -959,17 +962,16 @@ def run(args, keep=False):
     if not lines:
         raise RuntimeError("No spoken lines were found in the subtitles." if ass else
                            "No subtitle lines were found in the file.")
-    language = LANGUAGES.get((args.language or "").lower())
-    if language and language not in TIMED:
-        raise RuntimeError(f"Siphon can't yet time words spoken in {language}.")
+    language = speech_language(args.language)
     proc, drain, box = start_audio(args.video, args.stream)
     progress("audio", 0.0)
-    # The recogniser loads while FFmpeg reads the sound and the voice detector listens.
+    # The models load while FFmpeg reads the sound and the voice detector listens.
     loading = {}
 
     def load():
         try:
-            load_asr(args.models, torch)
+            load_speech(args.models, torch)
+            load_meaning(args.models)
         except BaseException as err:  # noqa: BLE001 - raised again below, on the sync's own thread
             loading["error"] = err
     loader = threading.Thread(target=load, daemon=True)
@@ -990,25 +992,15 @@ def run(args, keep=False):
         loader.join()
     if "error" in loading:
         raise loading["error"]
-    words, chunks = transcribe(audio, speech, args.models, language, torch)
-    del audio
-    if keep:
-        park_asr()
-    else:
-        LOADED.pop("asr", None)
-    torch.cuda.empty_cache()
-    # A sound track with no language tag: the aligner times words only in its own languages, and in any
-    # other it would give every word a guess.
-    heard = heard_language(chunks) if not language else None
-    if heard and heard.lower() not in {name.lower() for name in TIMED}:
-        raise RuntimeError(f"Siphon can't yet time words spoken in {heard}.")
-    out = pair(lines, words, chunks, speech, args.models, torch, np)
-    LOADED.pop("meaning", None)
-    if keep:
-        # The meaning model holds references to itself, so it leaves the card only when they are collected:
-        # left to wait, it shared the card with the next file's recogniser, 1 GB more.
-        import gc
-        gc.collect()
+    try:
+        words = transcribe(audio, speech, args.models, language, torch)
+        del audio
+        # What the recogniser worked with goes back to Windows: between files the card holds the models alone.
+        torch.cuda.empty_cache()
+        out = pair(lines, words, speech, args.models, torch, np)
+    finally:
+        if not keep:
+            LOADED.clear()
         torch.cuda.empty_cache()
     # With no line matched to its words, every time would be a guess.
     if all(o.get("guess") for o in out):

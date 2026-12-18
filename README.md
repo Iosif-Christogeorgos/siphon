@@ -82,7 +82,7 @@ Pause and resume, even after a restart. Dropped connections are retried on their
 2. If Windows shows **"Windows protected your PC"**, choose **More info**, then **Run anyway**. The installer isn't signed with a paid certificate.
 3. On first launch, Siphon downloads its tools (about 150 MB). After that it keeps them current by itself.
 
-**Requires** Windows 11, 64-bit. Nothing else needs to be installed. Sync to speech needs an NVIDIA graphics card with 8 GB or more, and about 11 GB of disk space.
+**Requires** Windows 11, 64-bit. Nothing else needs to be installed. Sync to speech needs an NVIDIA graphics card with 6 GB or more, and about 7 GB of disk space.
 
 ## How to use it
 

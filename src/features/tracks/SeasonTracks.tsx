@@ -322,7 +322,7 @@ function useRowSync(syncs: RowSync[], onDraft: (key: string, change: DraftChange
         disabled={locked}
         hint={
           status.state === "no_gpu"
-            ? "Syncing to the speech needs an NVIDIA graphics card with 8 GB of memory."
+            ? "Syncing to the speech needs an NVIDIA graphics card with 6 GB of memory."
             : status.state === "installing"
               ? `Subtitle sync is downloading: ${Math.round((status.progress ?? 0) * 100)}%.`
               : "Download subtitle sync in Settings to sync these to the speech."

@@ -41,7 +41,7 @@ export function SubtitleSync() {
       body = (
         <div className="space-y-1">
           <Status tone="off" label="Not available">
-            Needs an NVIDIA graphics card with 8 GB of memory
+            Needs an NVIDIA graphics card with 6 GB of memory
           </Status>
           {status.gpu && (
             <p className="flex items-center gap-1.5 pl-3 text-xs text-subtle-foreground">

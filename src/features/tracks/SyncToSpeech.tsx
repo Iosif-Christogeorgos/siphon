@@ -168,7 +168,7 @@ export function SyncToSpeech({
   const ready = status.state === "ready";
   const locked =
     status.state === "no_gpu"
-      ? "Needs an NVIDIA graphics card with 8 GB of memory."
+      ? "Needs an NVIDIA graphics card with 6 GB of memory."
       : status.state === "installing"
         ? `Subtitle sync is downloading: ${Math.round((status.progress ?? 0) * 100)}%.`
         : null;

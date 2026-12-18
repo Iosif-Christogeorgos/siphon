@@ -7,8 +7,8 @@
 //! subsync/
 //!   uv/uv.exe          Astral's uv, which installs the rest (checksum checked)
 //!   python/            a private Python 3.14: not registered with Windows, not on the PATH
-//!   env/               its packages: PyTorch with CUDA, Qwen3-ASR, sentence-transformers, Silero VAD
-//!   models/            Qwen3-ASR 1.7B, Qwen3-ForcedAligner 0.6B, BGE-M3 (half size), at pinned revisions
+//!   env/               its packages: PyTorch with CUDA, transformers, sentence-transformers, Silero VAD
+//!   models/            Cohere Transcribe 2 Nano, BGE-M3 (half size), at pinned revisions
 //!   siphon_sync.py     the sync itself (src-tauri/sync), written out from the app
 //!   work/              synced copies, kept only while a choice of tracks or an unfinished copy uses them
 //!   ready.json         written last: the install is whole
@@ -37,7 +37,7 @@ pub const STATUS_EVENT: &str = "subsync://status";
 pub const PROGRESS_EVENT: &str = "subsync://progress";
 
 const SCRIPT: &str = include_str!("../../sync/siphon_sync.py");
-/// Every package but PyTorch, at the versions tested (`uv pip freeze`, 2026-11-26).
+/// Every package but PyTorch, at the versions tested (`uv pip freeze`, 2026-12-18).
 const REQUIREMENTS: &str = include_str!("../../sync/requirements.txt");
 const UV_VERSION: &str = "0.13.10";
 const UV_ASSET: &str = "uv-x86_64-pc-windows-msvc.zip";
@@ -45,20 +45,21 @@ const PYTHON: &str = "3.14";
 const TORCH: [&str; 2] = ["torch==2.11.0+cu128", "torchaudio==2.11.0+cu128"];
 const TORCH_INDEX: &str = "https://download.pytorch.org/whl/cu128";
 /// Raised when the packages or models change: an older install is made again.
-const VERSION: u32 = 1;
-/// What is downloaded, measured 2026-11-26: the packages (PyTorch alone is 2.6 GB) and the models.
-const LIBRARIES_BYTES: u64 = 3_300_000_000;
-const MODELS_BYTES: u64 = 8_836_384_618;
-/// What it takes on disk once installed: the packages 4.9 GB, the models 7.3 GB.
-const DISK_BYTES: u64 = 12_300_000_000;
+/// 2: Cohere Transcribe 2 Nano in place of Qwen3-ASR and Qwen3-ForcedAligner
+/// (2026-12-18).
+const VERSION: u32 = 2;
+/// What is downloaded, measured 2026-12-18: the packages (PyTorch alone is 2.8 GB) and the models.
+const LIBRARIES_BYTES: u64 = 2_900_000_000;
+const MODELS_BYTES: u64 = 3_208_933_403;
+/// What it takes on disk once installed: the packages 4.8 GB, the models 2.1 GB.
+const DISK_BYTES: u64 = 7_000_000_000;
 /// The models and their work need this much of the graphics card's memory.
-const MIN_VRAM_MB: u64 = 8000;
+const MIN_VRAM_MB: u64 = 6000;
 /// What one sync takes of the graphics card's memory at its peak: measured
-/// 2026-12-18 on Arrival (2 h), 8.86 GiB held by PyTorch (8.15 on a 24-minute
-/// episode), and about half a gigabyte CUDA takes for itself. Two at once wouldn't
-/// fit even a 16 GB card, so syncs take turns, and each waits until this much is
-/// free (`wait_for_card`).
-const SYNC_VRAM_MB: u64 = 9700;
+/// 2026-12-18 on Arrival (2 h), 4.2 GiB held by PyTorch (the same over a season's
+/// episodes, the models kept loaded), and about half a gigabyte CUDA takes for
+/// itself. Syncs take turns, and each waits until this much is free (`wait_for_card`).
+const SYNC_VRAM_MB: u64 = 5000;
 /// What Windows and the programs on screen keep of a card at the least, which a
 /// sync can never have: on a card of under 10 GB, a sync waits only for the rest.
 const DESKTOP_VRAM_MB: u64 = 1024;
@@ -233,15 +234,18 @@ impl SubSync {
         self.root.join("models")
     }
 
-    fn is_installed(&self) -> bool {
+    /// The version of the install that was finished here, if one was.
+    fn installed_version(&self) -> Option<u32> {
         #[derive(Deserialize)]
         struct Ready {
             version: u32,
         }
-        let ready = std::fs::read(self.root.join("ready.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Ready>(&bytes).ok());
-        ready.is_some_and(|ready| ready.version == VERSION)
+        let bytes = std::fs::read(self.root.join("ready.json")).ok()?;
+        serde_json::from_slice::<Ready>(&bytes).ok().map(|ready| ready.version)
+    }
+
+    fn is_installed(&self) -> bool {
+        self.installed_version() == Some(VERSION)
             && self.python().is_file()
             && self.models().join("ready.json").is_file()
     }
@@ -259,7 +263,7 @@ impl SubSync {
             status.state = State::NoGpu;
             if let Some((name, mb)) = &gpu {
                 status.gpu = Some(format!(
-                    "{name} has {} GB of memory; subtitle sync needs 8 GB.",
+                    "{name} has {} GB of memory; subtitle sync needs 6 GB.",
                     (mb + 512) / 1024
                 ));
             }
@@ -449,6 +453,21 @@ impl SubSync {
             () = watching => unreachable!("the watch runs until stopped"),
         };
         installed?;
+        // What an older install has that these don't use goes: Qwen3-ASR and the packages only it needed.
+        let freeze = self
+            .uv(
+                &uv,
+                &["pip", "freeze", "--python", &python],
+                "The AI libraries couldn't be listed.",
+            )
+            .await?;
+        let unused = unlisted(&freeze);
+        if !unused.is_empty() {
+            let mut uninstall = vec!["pip", "uninstall", "--python", &python];
+            uninstall.extend(unused.iter().map(String::as_str));
+            self.uv(&uv, &uninstall, "Libraries no longer used couldn't be removed.")
+                .await?;
+        }
         // The packages are copied out of uv's cache (UV_LINK_MODE=copy), so it can go.
         let _ = tokio::fs::remove_dir_all(&cache).await;
 
@@ -475,6 +494,8 @@ impl SubSync {
         if let Err(message) = outcome {
             return Err(AppError::setup("The models couldn't be downloaded.").with_details(message));
         }
+        // The downloader's logs.
+        let _ = tokio::fs::remove_dir_all(self.root.join("hf")).await;
         tokio::fs::write(self.root.join("ready.json"), format!("{{\"version\": {VERSION}}}")).await?;
         Ok(())
     }
@@ -523,8 +544,8 @@ impl SubSync {
         .map_err(|err| AppError::internal("Unpacking uv was interrupted.").with_details(err.to_string()))?
     }
 
-    /// Runs uv with everything it makes kept inside Siphon's folder.
-    async fn uv(&self, uv: &Path, args: &[&str], failed: &str) -> Result<()> {
+    /// Runs uv with everything it makes kept inside Siphon's folder, and returns what it printed.
+    async fn uv(&self, uv: &Path, args: &[&str], failed: &str) -> Result<String> {
         let mut cmd = process::command(uv);
         cmd.args(args)
             .current_dir(&self.root)
@@ -538,7 +559,7 @@ impl SubSync {
             .stderr(Stdio::piped());
         let output = cmd.output().await?;
         if output.status.success() {
-            return Ok(());
+            return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
         }
         let details = String::from_utf8_lossy(&output.stderr);
         let tail: Vec<&str> = details.lines().rev().take(20).collect();
@@ -1031,6 +1052,23 @@ fn keep_tail(
     })
 }
 
+/// The packages `uv pip freeze` lists that neither [`REQUIREMENTS`] nor [`TORCH`] names.
+fn unlisted(freeze: &str) -> Vec<String> {
+    let wanted: std::collections::HashSet<String> =
+        REQUIREMENTS.lines().chain(TORCH).filter_map(package_name).collect();
+    freeze
+        .lines()
+        .filter_map(package_name)
+        .filter(|name| !wanted.contains(name))
+        .collect()
+}
+
+/// "Gradio_Client==1.0" → "gradio-client": a package's name as pip compares them.
+fn package_name(line: &str) -> Option<String> {
+    let name = line.split(['=', '<', '>', '!', '~', ';', '@', ' ']).next()?.trim();
+    (!name.is_empty() && !name.starts_with(['#', '-'])).then(|| name.to_ascii_lowercase().replace(['_', '.'], "-"))
+}
+
 /// "14208, 16303" → the first card's free and total memory, in MB.
 fn parse_memory(output: &str) -> Option<(u64, u64)> {
     let line = output.lines().find(|line| !line.trim().is_empty())?;
@@ -1096,10 +1134,28 @@ mod tests {
         assert_eq!(parse_memory("512, 8192\n14000, 16303\n"), Some((512, 8192)));
         assert_eq!(parse_memory("[N/A], 8192"), None);
         assert_eq!(parse_memory(""), None);
-        // A 16 GB card: what a sync takes. An 8 GB card: all but what Windows keeps.
+        // A 16 GB card: what a sync takes. A smaller card: all but what Windows keeps.
         assert_eq!(vram_needed(16303), SYNC_VRAM_MB);
-        assert_eq!(vram_needed(8192), 8192 - DESKTOP_VRAM_MB);
+        assert_eq!(vram_needed(5500), 5500 - DESKTOP_VRAM_MB);
         assert_eq!(vram_needed(0), 0);
+        // A 6 GB card can sync.
+        assert!(MIN_VRAM_MB <= 6141 && vram_needed(6141) == SYNC_VRAM_MB);
+    }
+
+    #[test]
+    fn an_older_install_loses_the_packages_these_dont_name() {
+        let freeze = "qwen-asr==0.0.6\ntorch==2.11.0+cu128\ntorchaudio==2.11.0+cu128\ntransformers==4.57.6\n\
+                      Gradio_Client==1.0\nsentence-transformers==5.7.0\nlibrosa==1.0.1\n";
+        assert_eq!(unlisted(freeze), ["qwen-asr", "gradio-client", "librosa"]);
+        // A fresh install loses nothing.
+        let fresh = format!("{REQUIREMENTS}torch==2.11.0+cu128\ntorchaudio==2.11.0+cu128\n");
+        assert!(unlisted(&fresh).is_empty());
+        assert_eq!(package_name("hf_xet==1.8.2"), Some("hf-xet".into()));
+        assert_eq!(
+            package_name("zope.interface @ file:///x"),
+            Some("zope-interface".into())
+        );
+        assert_eq!(package_name("-e ."), None);
     }
 
     #[test]

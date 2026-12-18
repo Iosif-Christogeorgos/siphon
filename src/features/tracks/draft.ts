@@ -127,8 +127,8 @@ export function withoutTrackSync(draft: Draft, index: number): Draft {
   return { ...draft, syncs };
 }
 
-/** The languages subtitle sync can time words in: Qwen3-ForcedAligner's (`TIMED` in `src-tauri/sync/siphon_sync.py`). */
-const TIMED = new Set(["en", "zh", "yue", "fr", "de", "it", "ja", "ko", "pt", "ru", "es"]);
+/** The languages subtitle sync can time words in: Cohere Transcribe 2's (`SPOKEN` in `src-tauri/sync/siphon_sync.py`). */
+const TIMED = new Set(["ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"]);
 
 /**
  * The sound a sync listens to, of the film's own: one in a language its words
