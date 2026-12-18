@@ -44,9 +44,9 @@ const UV_ASSET: &str = "uv-x86_64-pc-windows-msvc.zip";
 const PYTHON: &str = "3.14";
 const TORCH: [&str; 2] = ["torch==2.11.0+cu128", "torchaudio==2.11.0+cu128"];
 const TORCH_INDEX: &str = "https://download.pytorch.org/whl/cu128";
-/// Raised when the packages or models change: an older install is made again.
-/// 2: Cohere Transcribe 2 Nano in place of Qwen3-ASR and Qwen3-ForcedAligner
-/// (2026-12-18).
+/// Raised when the packages or models change: an older install is made again,
+/// at launch (`is_outdated`). 2: Cohere Transcribe 2 Nano in place of Qwen3-ASR
+/// and Qwen3-ForcedAligner (2026-12-18).
 const VERSION: u32 = 2;
 /// What is downloaded, measured 2026-12-18: the packages (PyTorch alone is 2.8 GB) and the models.
 const LIBRARIES_BYTES: u64 = 2_900_000_000;
@@ -248,6 +248,14 @@ impl SubSync {
         self.installed_version() == Some(VERSION)
             && self.python().is_file()
             && self.models().join("ready.json").is_file()
+    }
+
+    /// Whether an older Siphon finished an install here, of other packages or
+    /// models: it is made again at launch, as the tools update themselves, since
+    /// the user asked for subtitle sync once already. Only what changed is
+    /// downloaded, and what is no longer used is deleted.
+    pub fn is_outdated(&self) -> bool {
+        self.installed_version().is_some_and(|version| version != VERSION)
     }
 
     /// The current state, with the graphics card looked for the first time.

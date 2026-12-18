@@ -95,7 +95,13 @@ fn main() {
             // A copy of tracks that was paused or failed still reads the files it adds tracks from.
             downloads.regrant_inputs(&app.state::<local::Grants>());
             subsync.keep_work(&downloads.inputs_kept());
-            app.manage(Arc::new(subsync));
+            let subsync = Arc::new(subsync);
+            app.manage(subsync.clone());
+            if subsync.is_outdated() {
+                tauri::async_runtime::spawn(async move {
+                    let _ = subsync.install().await;
+                });
+            }
             app.manage(sessions::Sessions::load(app.handle()));
             app.manage(sessions::sign_in::SignInWindow::default());
             app.manage(Arc::new(downloads));
