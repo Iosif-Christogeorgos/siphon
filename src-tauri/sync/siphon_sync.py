@@ -6,8 +6,12 @@
 #   python siphon_sync.py run --models DIR --video FILM --stream N [--language eng] --subs FILE.srt|.ass
 #                             [--charset CP1253] --out OUT.srt|.ass
 #       Syncs the subtitles to the speech and writes OUT (UTF-8), SRT as SRT and ASS or SSA as ASS or SSA.
+#   python siphon_sync.py serve --models DIR
+#       Syncs one file after another, each asked for on stdin as one JSON object a line (video, stream,
+#       language, subs, charset, out), keeping the models loaded between them. Ends when stdin closes.
 #
-# Every line it prints on stdout is one JSON object: {"event": "progress", ...}, then one "done" or "error".
+# Every line it prints on stdout is one JSON object: {"event": "progress", ...}, then one "done" or "error"
+# (one for each file when serving).
 #
 # How a sync works:
 #   1. The dialogue is pulled out of the film (its centre channel, where films put speech).
@@ -56,6 +60,42 @@ LANGUAGES = {
 # The languages Qwen3-ForcedAligner can time words in.
 TIMED = {"Chinese", "English", "Cantonese", "French", "German", "Italian", "Japanese", "Korean", "Portuguese",
          "Russian", "Spanish"}
+
+
+# The models loaded. The recogniser and aligner are kept between files while serving, in the PC's memory
+# while the meaning model works (`park_asr`), so the card never holds more than a single sync does: both
+# kept on the card took 16 GB of a 16 GB card by the second file. The meaning model is loaded for each file
+# (2 s).
+LOADED = {}
+
+
+def load_asr(models, torch):
+    if "asr" not in LOADED:
+        from qwen_asr import Qwen3ASRModel
+        LOADED["asr"] = Qwen3ASRModel.from_pretrained(
+            os.path.join(models, "asr"), dtype=torch.bfloat16, device_map="cuda:0",
+            max_inference_batch_size=16, max_new_tokens=384,
+            forced_aligner=os.path.join(models, "aligner"),
+            forced_aligner_kwargs=dict(dtype=torch.bfloat16, device_map="cuda:0"),
+        )
+    else:
+        LOADED["asr"].model.to("cuda:0")
+        LOADED["asr"].forced_aligner.model.to("cuda:0")
+    return LOADED["asr"]
+
+
+def park_asr():
+    LOADED["asr"].model.to("cpu")
+    LOADED["asr"].forced_aligner.model.to("cpu")
+
+
+def load_meaning(models):
+    if "meaning" not in LOADED:
+        from sentence_transformers import SentenceTransformer
+        model = SentenceTransformer(os.path.join(models, "meaning"), device="cuda")
+        model.half()
+        LOADED["meaning"] = model
+    return LOADED["meaning"]
 
 
 def say(**event):
@@ -409,7 +449,6 @@ def speech_regions(audio, torch):
 
 
 def transcribe(audio, speech, models, language, torch):
-    from qwen_asr import Qwen3ASRModel
     chunks, cur = [], None
     for s in speech:
         if cur and s["end"] - cur[0] <= 30.0:
@@ -420,12 +459,7 @@ def transcribe(audio, speech, models, language, torch):
             cur = [s["start"], s["end"]]
     if cur:
         chunks.append(cur)
-    model = Qwen3ASRModel.from_pretrained(
-        os.path.join(models, "asr"), dtype=torch.bfloat16, device_map="cuda:0",
-        max_inference_batch_size=16, max_new_tokens=384,
-        forced_aligner=os.path.join(models, "aligner"),
-        forced_aligner_kwargs=dict(dtype=torch.bfloat16, device_map="cuda:0"),
-    )
+    model = load_asr(models, torch)
     words, texts = [], []
     B = 16  # as tested: a different batch pads the clips differently, and the transcript can change
     for i in range(0, len(chunks), B):
@@ -437,8 +471,6 @@ def transcribe(audio, speech, models, language, torch):
             for it in (r.time_stamps or []):
                 words.append({"w": it.text, "s": round(a + it.start_time, 3), "e": round(a + it.end_time, 3)})
         progress("words", min(1.0, (i + B) / max(1, len(chunks))))
-    del model
-    torch.cuda.empty_cache()
     return words, texts
 
 
@@ -577,9 +609,11 @@ def pair(lines, words, chunks, speech, models, torch, np):
     model = SentenceTransformer(os.path.join(models, "meaning"), device="cuda")
     model.half()
     lk, sk = list(line_keys), list(span_keys)
-    le = model.encode([line_keys[x] for x in lk], batch_size=256, normalize_embeddings=True, convert_to_numpy=True)
+    le = model.encode([line_keys[x] for x in lk], batch_size=256, normalize_embeddings=True, convert_to_numpy=True,
+                      show_progress_bar=False)
     progress("pairing", 0.3)
-    se = model.encode([span_keys[x] for x in sk], batch_size=256, normalize_embeddings=True, convert_to_numpy=True)
+    se = model.encode([span_keys[x] for x in sk], batch_size=256, normalize_embeddings=True, convert_to_numpy=True,
+                      show_progress_bar=False)
     li = {x: q for q, x in enumerate(lk)}
     si = {x: q for q, x in enumerate(sk)}
     progress("pairing", 0.6)
@@ -658,8 +692,10 @@ def pair(lines, words, chunks, speech, models, torch, np):
             head = [" ".join(w["d"] for w in ws[cut[-1]:q]) for q in qs]
             tail = [" ".join(w["d"] for w in ws[q:]) for q in qs]
             rest = " ".join(lines[y]["text"] for y in range(x + 1, s0 + k))
-            eh = model.encode(head + tail, batch_size=128, normalize_embeddings=True, convert_to_numpy=True)
-            e_line, e_rest = model.encode([lines[x]["text"], rest], normalize_embeddings=True, convert_to_numpy=True)
+            eh = model.encode(head + tail, batch_size=128, normalize_embeddings=True, convert_to_numpy=True,
+                              show_progress_bar=False)
+            e_line, e_rest = model.encode([lines[x]["text"], rest], normalize_embeddings=True,
+                                          convert_to_numpy=True, show_progress_bar=False)
             q_n = len(qs)
             val = eh[:q_n] @ e_line + eh[q_n:] @ e_rest + np.array(
                 [0.05 if ws[q]["s"] - ws[q - 1]["e"] >= 0.15 else 0.0 for q in qs])
@@ -801,7 +837,8 @@ def pair(lines, words, chunks, speech, models, torch, np):
     return out
 
 
-def run(args):
+def run(args, keep=False):
+    """Syncs one file. `keep` keeps the models loaded afterwards, for the next file."""
     t0 = time.time()
     import numpy as np
     import torch
@@ -817,19 +854,47 @@ def run(args):
         raise RuntimeError(f"Siphon can't yet time words spoken in {language}.")
     proc, drain, box = start_audio(args.video, args.stream)
     progress("audio", 0.0)
-    drain.join()
-    if proc.returncode != 0 or not box.get("raw"):
-        raise RuntimeError("Couldn't read the film's sound." + (" " + box.get("err", "")[-300:] if box.get("err") else ""))
-    audio = np.frombuffer(box["raw"], dtype=np.float32).copy()
-    del box["raw"]
-    progress("audio", 1.0)
-    speech = speech_regions(audio, torch)
-    progress("speech", 1.0)
-    if not speech:
-        raise RuntimeError("No speech was heard in this sound track.")
+    # The recogniser loads while FFmpeg reads the sound and the voice detector listens.
+    loading = {}
+
+    def load():
+        try:
+            load_asr(args.models, torch)
+        except BaseException as err:  # noqa: BLE001 - raised again below, on the sync's own thread
+            loading["error"] = err
+    loader = threading.Thread(target=load, daemon=True)
+    loader.start()
+    try:
+        drain.join()
+        if proc.returncode != 0 or not box.get("raw"):
+            raise RuntimeError("Couldn't read the film's sound." +
+                               (" " + box.get("err", "")[-300:] if box.get("err") else ""))
+        audio = np.frombuffer(box["raw"], dtype=np.float32).copy()
+        del box["raw"]
+        progress("audio", 1.0)
+        speech = speech_regions(audio, torch)
+        progress("speech", 1.0)
+        if not speech:
+            raise RuntimeError("No speech was heard in this sound track.")
+    finally:
+        loader.join()
+    if "error" in loading:
+        raise loading["error"]
     words, chunks = transcribe(audio, speech, args.models, language, torch)
     del audio
+    if keep:
+        park_asr()
+    else:
+        LOADED.pop("asr", None)
+    torch.cuda.empty_cache()
     out = pair(lines, words, chunks, speech, args.models, torch, np)
+    LOADED.pop("meaning", None)
+    if keep:
+        # The meaning model holds references to itself, so it leaves the card only when they are collected:
+        # left to wait, it shared the card with the next file's recogniser, 1 GB more.
+        import gc
+        gc.collect()
+        torch.cuda.empty_cache()
     # With no line matched to its words, every time would be a guess.
     if all(o.get("guess") for o in out):
         raise RuntimeError("None of the lines matched what is said in the film. The subtitles may be for another film.")
@@ -845,11 +910,27 @@ def run(args):
         placed_at=guesses[:50], moved=moved, seconds=round(time.time() - t0, 1))
 
 
+def serve(models):
+    """Syncs one file after another as Siphon asks for them on stdin, the models kept loaded between them:
+    loading them again took about a third of an episode's sync. A file that fails says so and the next
+    is still synced."""
+    for raw in sys.stdin:
+        if not raw.strip():
+            continue
+        try:
+            job = {"language": None, "charset": None, **json.loads(raw), "models": models}
+            run(argparse.Namespace(**job), keep=True)
+        except Exception as err:  # noqa: BLE001 - every failure is reported as one line
+            say(event="error", message=str(err) or err.__class__.__name__)
+
+
 def main():
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="mode", required=True)
     s = sub.add_parser("setup")
     s.add_argument("--models", required=True)
+    v = sub.add_parser("serve")
+    v.add_argument("--models", required=True)
     r = sub.add_parser("run")
     r.add_argument("--models", required=True)
     r.add_argument("--video", required=True)
@@ -862,6 +943,8 @@ def main():
     try:
         if args.mode == "setup":
             setup(args.models)
+        elif args.mode == "serve":
+            serve(args.models)
         else:
             run(args)
     except Exception as err:  # noqa: BLE001 - every failure is reported as one line

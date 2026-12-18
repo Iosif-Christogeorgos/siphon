@@ -16,7 +16,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -24,7 +24,7 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::binaries::sources::find_sha256;
 use crate::binaries::BinaryManager;
@@ -54,13 +54,18 @@ const DISK_BYTES: u64 = 12_300_000_000;
 /// The models and their work need this much of the graphics card's memory.
 const MIN_VRAM_MB: u64 = 8000;
 /// What one sync takes of the graphics card's memory at its peak: measured
-/// 2026-11-26 on a Korra episode, 8.35 GB held by PyTorch, and about half a
-/// gigabyte CUDA takes for itself. Two at once wouldn't fit even a 16 GB card,
-/// so syncs take turns, and each waits until this much is free (`wait_for_card`).
-const SYNC_VRAM_MB: u64 = 9000;
+/// 2026-12-18 on Arrival (2 h), 8.86 GiB held by PyTorch (8.15 on a 24-minute
+/// episode), and about half a gigabyte CUDA takes for itself. Two at once wouldn't
+/// fit even a 16 GB card, so syncs take turns, and each waits until this much is
+/// free (`wait_for_card`).
+const SYNC_VRAM_MB: u64 = 9700;
 /// What Windows and the programs on screen keep of a card at the least, which a
 /// sync can never have: on a card of under 10 GB, a sync waits only for the rest.
 const DESKTOP_VRAM_MB: u64 = 1024;
+/// How long the sync's script stays running, its models loaded, after a sync,
+/// for the next one: a season's episodes follow each other within moments.
+/// Loading the models again took about a third of an episode's sync.
+const KEEP_LOADED: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -143,6 +148,41 @@ pub struct SubSync {
     syncing_in: Mutex<Option<PathBuf>>,
     running: AtomicU32,
     cancelled: AtomicBool,
+    /// The script, kept running between syncs that follow each other.
+    worker: Arc<tokio::sync::Mutex<Option<Worker>>>,
+    /// Counts the syncs asked for: the script is ended only if none came since.
+    turn: Arc<AtomicU64>,
+}
+
+/// The sync's script running as `serve`, which syncs one file after another
+/// as they are written to it, its models loaded once.
+struct Worker {
+    child: tokio::process::Child,
+    pid: u32,
+    stdin: tokio::process::ChildStdin,
+    lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    /// The last of what it printed on stderr, for when it dies.
+    errors: Arc<Mutex<std::collections::VecDeque<String>>>,
+}
+
+impl Worker {
+    fn errors(&self) -> String {
+        Vec::from(self.errors.lock().unwrap().clone()).join("\n")
+    }
+
+    /// Closes its input, which ends it once it has finished, and kills it if it doesn't end.
+    async fn end(self) {
+        let Self {
+            mut child, pid, stdin, ..
+        } = self;
+        drop(stdin);
+        if tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .is_err()
+        {
+            process::kill_tree(pid).await;
+        }
+    }
 }
 
 impl SubSync {
@@ -176,6 +216,8 @@ impl SubSync {
             syncing_in: Mutex::new(None),
             running: AtomicU32::new(0),
             cancelled: AtomicBool::new(false),
+            worker: Arc::new(tokio::sync::Mutex::new(None)),
+            turn: Arc::new(AtomicU64::new(0)),
         };
         if sync.is_installed() {
             sync.status.lock().unwrap().state = State::Ready;
@@ -544,56 +586,137 @@ impl SubSync {
         cmd
     }
 
-    /// Runs the script, handing each JSON line to `on_line`. Ok(Ok(done line)) when it
-    /// finished, Ok(Err(message)) when it reported a failure, Err(details) when it died.
-    async fn run_script(
-        &self,
-        mut cmd: tokio::process::Command,
-        on_line: impl Fn(&serde_json::Value),
-    ) -> std::result::Result<std::result::Result<serde_json::Value, String>, String> {
+    /// Runs the script, handing each JSON line to `on_line`, until it ends.
+    async fn run_script(&self, mut cmd: tokio::process::Command, on_line: impl Fn(&serde_json::Value)) -> Outcome {
         process::below_others(&mut cmd);
         let mut child = cmd.spawn().map_err(|err| err.to_string())?;
         process::end_with_siphon(&child);
         self.running.store(child.id().unwrap_or(0), Ordering::SeqCst);
         let stdout = child.stdout.take().ok_or("no output")?;
         let stderr = child.stderr.take().ok_or("no output")?;
-        let errors = tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            let mut tail = std::collections::VecDeque::new();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if tail.len() == 40 {
-                    tail.pop_front();
-                }
-                tail.push_back(line);
-            }
-            Vec::from(tail).join("\n")
-        });
-        let mut ending = None;
+        let errors = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+        let tail = keep_tail(stderr, errors.clone());
         let mut lines = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
-                continue;
-            };
-            match value.get("event").and_then(|v| v.as_str()) {
-                Some("progress") => on_line(&value),
-                Some("done") => ending = Some(Ok(value)),
-                Some("error") => {
-                    ending = Some(Err(value
-                        .get("message")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("The sync failed.")
-                        .to_string()));
-                }
-                _ => {}
-            }
-        }
+        let ending = read_events(&mut lines, on_line).await;
+        while let Ok(Some(_)) = lines.next_line().await {}
         let status = child.wait().await.map_err(|err| err.to_string())?;
         self.running.store(0, Ordering::SeqCst);
-        let errors = errors.await.unwrap_or_default();
+        let _ = tail.await;
         match ending {
             Some(ending) => Ok(ending),
-            None => Err(format!("{status}\n{errors}")),
+            None => Err(format!(
+                "{status}\n{}",
+                Vec::from(errors.lock().unwrap().clone()).join("\n")
+            )),
         }
+    }
+
+    /// Starts the script as `serve`, to sync one file after another with its models loaded once.
+    fn start_worker(&self) -> std::io::Result<Worker> {
+        let mut cmd = self.python_command();
+        cmd.env("HF_HUB_OFFLINE", "1")
+            .arg(self.root.join("siphon_sync.py"))
+            .arg("serve")
+            .arg("--models")
+            .arg(self.models())
+            .stdin(Stdio::piped());
+        process::below_others(&mut cmd);
+        let mut child = cmd.spawn()?;
+        process::end_with_siphon(&child);
+        let pid = child.id().unwrap_or(0);
+        let missing = || std::io::Error::other("the sync's script has no input or output");
+        let stdin = child.stdin.take().ok_or_else(missing)?;
+        let stdout = child.stdout.take().ok_or_else(missing)?;
+        let stderr = child.stderr.take().ok_or_else(missing)?;
+        let errors = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+        keep_tail(stderr, errors.clone());
+        Ok(Worker {
+            child,
+            pid,
+            stdin,
+            lines: BufReader::new(stdout).lines(),
+            errors,
+        })
+    }
+
+    /// Syncs `job` in the script kept running, starting it if none is. The script
+    /// is ended after a failure; after a sync, [`KEEP_LOADED`] later unless another
+    /// has begun meanwhile.
+    async fn run_job(&self, key: &str, job: &serde_json::Value) -> Result<Outcome> {
+        let mut slot = self.worker.lock().await;
+        if slot
+            .as_mut()
+            .is_some_and(|worker| !matches!(worker.child.try_wait(), Ok(None)))
+        {
+            *slot = None;
+        }
+        if slot.is_none() {
+            // Only once the card has room (a film's own track was taken out first, which needs none);
+            // a script kept running holds its share of the card already. Stopped meanwhile, `sync` takes
+            // the work folder away, the track taken out with it.
+            self.wait_for_card(key).await?;
+            let worker = self
+                .start_worker()
+                .map_err(|err| AppError::internal("The sync couldn't start.").with_details(err.to_string()))?;
+            *slot = Some(worker);
+        }
+        let Some(worker) = slot.as_mut() else {
+            unreachable!("started above")
+        };
+        self.running.store(worker.pid, Ordering::SeqCst);
+        let mut line = job.to_string();
+        line.push('\n');
+        let sent = async {
+            worker.stdin.write_all(line.as_bytes()).await?;
+            worker.stdin.flush().await
+        }
+        .await;
+        let app = self.app.clone();
+        let ending = match sent {
+            Ok(()) => {
+                read_events(&mut worker.lines, |line| {
+                    let progress = SyncProgress {
+                        key: key.to_string(),
+                        stage: line.get("stage").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        fraction: line.get("fraction").and_then(serde_json::Value::as_f64).unwrap_or(0.0),
+                    };
+                    let _ = app.emit(PROGRESS_EVENT, progress);
+                })
+                .await
+            }
+            Err(_) => None,
+        };
+        self.running.store(0, Ordering::SeqCst);
+        if let Some(Ok(done)) = ending {
+            drop(slot);
+            self.end_later();
+            return Ok(Ok(Ok(done)));
+        }
+        let Some(worker) = slot.take() else {
+            unreachable!("running above")
+        };
+        let errors = worker.errors();
+        worker.end().await;
+        Ok(match ending {
+            Some(failed) => Ok(failed),
+            None => Err(format!("the sync's script ended\n{errors}")),
+        })
+    }
+
+    /// Ends the script kept running once [`KEEP_LOADED`] has passed with no sync
+    /// begun since, giving the graphics card back.
+    fn end_later(&self) {
+        let (worker, turn) = (self.worker.clone(), self.turn.clone());
+        let mine = turn.load(Ordering::SeqCst);
+        tokio::spawn(async move {
+            tokio::time::sleep(KEEP_LOADED).await;
+            let mut slot = worker.lock().await;
+            if turn.load(Ordering::SeqCst) == mine {
+                if let Some(worker) = slot.take() {
+                    worker.end().await;
+                }
+            }
+        });
     }
 
     /// Takes the download away again, all of it.
@@ -604,6 +727,9 @@ impl SubSync {
         let Ok(_syncing) = self.syncing.try_lock() else {
             return Err(AppError::new(ErrorKind::Busy, "A subtitle file is being synced."));
         };
+        if let Some(worker) = self.worker.lock().await.take() {
+            worker.end().await;
+        }
         let root = self.root.clone();
         tokio::task::spawn_blocking(move || {
             std::fs::remove_dir_all(&root).or_else(|err| match err.kind() {
@@ -644,6 +770,8 @@ impl SubSync {
                 "Another subtitle file is being synced. Try again when it's done.",
             ));
         };
+        // The script kept running from the last sync stays for this one.
+        self.turn.fetch_add(1, Ordering::SeqCst);
         // FFmpeg reads the film all through the sync: it isn't swapped for a new version meanwhile.
         let bins = self.app.state::<Arc<BinaryManager>>().inner().clone();
         let _tools = bins.in_use().await;
@@ -719,44 +847,19 @@ impl SubSync {
         };
         let out = work.join(format!("{stem}.synced.{kind}"));
 
-        // Only once the card has room (a film's own track was taken out first, which needs none).
-        // Stopped meanwhile, `sync` takes the work folder away, the track taken out with it.
-        self.wait_for_card(key).await?;
-
-        let mut cmd = self.python_command();
-        cmd.env("HF_HUB_OFFLINE", "1")
-            .arg(self.root.join("siphon_sync.py"))
-            .arg("run")
-            .arg("--models")
-            .arg(self.models())
-            .arg("--video")
-            .arg(video)
-            .arg("--stream")
-            .arg(stream.to_string())
-            .arg("--subs")
-            .arg(&subs)
-            .arg("--out")
-            .arg(&out);
-        if let Some(language) = language {
-            cmd.arg("--language").arg(language);
-        }
-        if let Some(charset) = charset {
-            cmd.arg("--charset").arg(charset);
-        }
-        let app = self.app.clone();
-        let outcome = self
-            .run_script(cmd, |line| {
-                let progress = SyncProgress {
-                    key: key.to_string(),
-                    stage: line.get("stage").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                    fraction: line.get("fraction").and_then(serde_json::Value::as_f64).unwrap_or(0.0),
-                };
-                let _ = app.emit(PROGRESS_EVENT, progress);
-            })
-            .await;
+        let job = serde_json::json!({
+            "video": video.to_string_lossy(),
+            "stream": stream.to_string(),
+            "language": language,
+            "subs": subs.to_string_lossy(),
+            "charset": charset,
+            "out": out.to_string_lossy(),
+        });
+        let outcome = self.run_job(key, &job).await;
         if taken_out {
             let _ = tokio::fs::remove_file(&subs).await;
         }
+        let outcome = outcome?;
         if self.cancelled.swap(false, Ordering::SeqCst) {
             return Err(AppError::cancelled());
         }
@@ -882,6 +985,52 @@ impl SubSync {
     }
 }
 
+/// How a run of the script went: Ok(Ok(its done line)) when it finished,
+/// Ok(Err(message)) when it said it failed, Err(details) when it died.
+type Outcome = std::result::Result<std::result::Result<serde_json::Value, String>, String>;
+
+/// Reads the script's JSON lines, handing each progress line to `on_line`, until
+/// one says it is done or failed: Some(Ok(done line)) or Some(Err(message)); None
+/// if its output ended first.
+async fn read_events<R: tokio::io::AsyncBufRead + Unpin>(
+    lines: &mut tokio::io::Lines<R>,
+    on_line: impl Fn(&serde_json::Value),
+) -> Option<std::result::Result<serde_json::Value, String>> {
+    while let Ok(Some(line)) = lines.next_line().await {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        match value.get("event").and_then(|v| v.as_str()) {
+            Some("progress") => on_line(&value),
+            Some("done") => return Some(Ok(value)),
+            Some("error") => {
+                let message = value.get("message").and_then(|v| v.as_str());
+                return Some(Err(message.unwrap_or("The sync failed.").to_string()));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Keeps the last 40 lines of `stderr` in `tail` until it closes: read all along,
+/// so the script never waits on a full pipe.
+fn keep_tail(
+    stderr: tokio::process::ChildStderr,
+    tail: Arc<Mutex<std::collections::VecDeque<String>>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let mut tail = tail.lock().unwrap();
+            if tail.len() == 40 {
+                tail.pop_front();
+            }
+            tail.push_back(line);
+        }
+    })
+}
+
 /// "14208, 16303" → the first card's free and total memory, in MB.
 fn parse_memory(output: &str) -> Option<(u64, u64)> {
     let line = output.lines().find(|line| !line.trim().is_empty())?;
@@ -962,6 +1111,7 @@ mod tests {
                 "PyTorch comes from its CUDA index: {line}"
             );
         }
-        assert!(SCRIPT.contains("def run(args)"));
+        assert!(SCRIPT.contains("def run(args, keep=False)"));
+        assert!(SCRIPT.contains("def serve(models)"));
     }
 }
