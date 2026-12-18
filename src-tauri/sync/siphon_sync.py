@@ -562,10 +562,19 @@ def pair(lines, words, chunks, speech, models, torch, np):
         return (int(np.argmax(cand)) - lim + at) * FR, float(cand.max())
 
     ratio, off, best = 1.0, 0.0, -1e18
+    far = (1.0, 0.0, -1e18)
     for r in (1.0, 25 / 23.976, 23.976 / 25, 24 / 23.976, 23.976 / 24, 25 / 24, 24 / 25):
-        o, s = best_offset(subs_frames(r))
+        frames = subs_frames(r)
+        o, s = best_offset(frames)
         if s > best:
             ratio, off, best = r, o, s
+        o, s = best_offset(frames, max_off=900.0)
+        if s > far[2]:
+            far = (r, o, s)
+    # Looked for within 2 minutes, then within 15: a file 4 minutes late paired a third of its lines with the
+    # wrong words. The farther fit is taken only when it agrees clearly better than the nearer one.
+    if abs(far[1]) > 120.0 and far[2] > 1.2 * best:
+        ratio, off, best = far
     pts = []
     for a in np.arange(0, lines[-1]["s"], 600):
         sel = [a <= l["s"] < a + 600 for l in lines]
@@ -576,7 +585,22 @@ def pair(lines, words, chunks, speech, models, torch, np):
         # Within 20 s of the whole film's offset: of 0, a file more than 20 s off was put back where it was.
         o, _ = best_offset(subs_frames(ratio, sel), mask, 20, off)
         pts.append((a + 300, o - off))
-    slope, inter = (np.polyfit([p[0] for p in pts], [p[1] for p in pts], 1) if len(pts) >= 3 else (0.0, 0.0))
+
+    def fit(pts):
+        """A straight line through the stretches' offsets, leaving out, one at a time, a stretch more than 3 s
+        off it (one of music, or past a scene the film or the file lacks, found a wrong offset and tilted the
+        line for the whole film). With none so far off, the line is as it was."""
+        pts = list(pts)
+        while True:
+            slope, inter = np.polyfit([p[0] for p in pts], [p[1] for p in pts], 1)
+            if len(pts) <= 4:
+                return slope, inter
+            miss = [abs(y - (slope * x + inter)) for x, y in pts]
+            worst = int(np.argmax(miss))
+            if miss[worst] <= 3.0:
+                return slope, inter
+            del pts[worst]
+    slope, inter = fit(pts) if len(pts) >= 3 else (0.0, 0.0)
     for l in lines:
         l["p"] = l["s"] * ratio + off + slope * l["s"] + inter
     progress("pairing", 0.1)
@@ -596,18 +620,21 @@ def pair(lines, words, chunks, speech, models, torch, np):
                     break
                 yield j, m
 
-    span_keys, line_keys, cands = {}, {}, []
-    for i in range(G):
-        for k in (1, 2, 3):
-            if i + k > G or (k > 1 and lines[i + k - 1]["s"] - lines[i + k - 2]["e"] > 1.0):
-                break
-            line_keys.setdefault((i, k), " ".join(lines[x]["text"] for x in range(i, i + k)))
-            for j, m in spans_near(lines[i]["p"]):
-                span_keys.setdefault((j, m), " ".join(phrases[x]["text"] for x in range(j, j + m)))
-                cands.append((i, k, j, m))
-    from sentence_transformers import SentenceTransformer
-    model = SentenceTransformer(os.path.join(models, "meaning"), device="cuda")
-    model.half()
+    span_keys, line_keys = {}, {}
+
+    def candidates(rows):
+        found = []
+        for i in rows:
+            for k in (1, 2, 3):
+                if i + k > G or (k > 1 and lines[i + k - 1]["s"] - lines[i + k - 2]["e"] > 1.0):
+                    break
+                line_keys.setdefault((i, k), " ".join(lines[x]["text"] for x in range(i, i + k)))
+                for j, m in spans_near(lines[i]["p"]):
+                    span_keys.setdefault((j, m), " ".join(phrases[x]["text"] for x in range(j, j + m)))
+                    found.append((i, k, j, m))
+        return found
+    cands = candidates(range(G))
+    model = load_meaning(models)
     lk, sk = list(line_keys), list(span_keys)
     le = model.encode([line_keys[x] for x in lk], batch_size=256, normalize_embeddings=True, convert_to_numpy=True,
                       show_progress_bar=False)
@@ -621,56 +648,126 @@ def pair(lines, words, chunks, speech, models, torch, np):
     # Pairing.
     TAU, TIME_W, GROUP, SKIPW, EXTRA = 0.50, 0.015, 0.06, 0.015, 0.01
     NEG = -1e9
-    score = np.full((G + 1, J + 1), NEG)
-    back = np.zeros((G + 1, J + 1, 3), dtype=np.int32)
-    score[0, :] = 0.0
-    back[0, 1:] = (2, 0, 1)
-    by_i = {}
-    for c in cands:
-        by_i.setdefault(c[0], []).append(c)
     words_in = [len(p["words"]) for p in phrases]
-    for i in range(1, G + 1):
-        row = score[i - 1].copy()
-        brow = np.zeros((J + 1, 3), dtype=np.int32)
-        brow[:] = (1, 1, 0)
-        for k in (1, 2, 3):
-            s0 = i - k
-            if s0 < 0:
+
+    def solve(cands):
+        score = np.full((G + 1, J + 1), NEG)
+        back = np.zeros((G + 1, J + 1, 3), dtype=np.int32)
+        score[0, :] = 0.0
+        back[0, 1:] = (2, 0, 1)
+        by_i = {}
+        for c in cands:
+            by_i.setdefault(c[0], []).append(c)
+        for i in range(1, G + 1):
+            row = score[i - 1].copy()
+            brow = np.zeros((J + 1, 3), dtype=np.int32)
+            brow[:] = (1, 1, 0)
+            for k in (1, 2, 3):
+                s0 = i - k
+                if s0 < 0:
+                    continue
+                for (_, kk, j, m) in by_i.get(s0, []):
+                    if kk != k:
+                        continue
+                    sim = float(le[li[(s0, k)]] @ se[si[(j, m)]])
+                    if sim < TAU - 0.05:
+                        continue
+                    if k > 1 and sum(words_in[j:j + m]) < 2 * k:
+                        continue
+                    g = (sim - TAU) * (1 + 0.5 * (k - 1)) - TIME_W * abs(phrases[j]["s"] - lines[s0]["p"]) \
+                        - GROUP * (k - 1) - EXTRA * (m - 1)
+                    v = score[s0, j] + g
+                    if v > row[j + m]:
+                        row[j + m] = v
+                        brow[j + m] = (3, k, m)
+            for j in range(1, J + 1):
+                v = row[j - 1] - SKIPW * words_in[j - 1]
+                if v > row[j]:
+                    row[j] = v
+                    brow[j] = (2, 0, 1)
+            score[i] = row
+            back[i] = brow
+        found = []
+        i, j = G, J
+        while i > 0:
+            kind, k, m = back[i, j]
+            if kind == 3:
+                s0, j0 = i - k, j - m
+                found.append((s0, k, j0, m, float(le[li[(s0, k)]] @ se[si[(j0, m)]])))
+                i, j = s0, j0
+            elif kind == 2:
+                j -= 1
+            else:
+                i -= 1
+        found.reverse()
+        return found
+    pairs = solve(cands)
+    progress("pairing", 0.7)
+
+    # A second look where many lines in a row paired with nothing: the copy may have a scene the film
+    # lacks, or the film one the copy lacks, so everything after it is off by more than the straight line
+    # through the film allows; or the whole file is off by more than the fit looked. Such a run is fitted
+    # on its own, within the speech left between the lines paired around it, and paired again; kept only
+    # if many of its lines then pair. A sync with no such run is as it was.
+    def paired_lines(found):
+        done = [None] * G
+        for s0, k, j0, m, _ in found:
+            for x in range(s0, s0 + k):
+                done[x] = (j0, j0 + m)
+        return done
+
+    for _ in range(3):
+        done = paired_lines(pairs)
+        runs, x = [], 0
+        while x < G:
+            if done[x]:
+                x += 1
                 continue
-            for (_, kk, j, m) in by_i.get(s0, []):
-                if kk != k:
-                    continue
-                sim = float(le[li[(s0, k)]] @ se[si[(j, m)]])
-                if sim < TAU - 0.05:
-                    continue
-                if k > 1 and sum(words_in[j:j + m]) < 2 * k:
-                    continue
-                g = (sim - TAU) * (1 + 0.5 * (k - 1)) - TIME_W * abs(phrases[j]["s"] - lines[s0]["p"]) \
-                    - GROUP * (k - 1) - EXTRA * (m - 1)
-                v = score[s0, j] + g
-                if v > row[j + m]:
-                    row[j + m] = v
-                    brow[j + m] = (3, k, m)
-        for j in range(1, J + 1):
-            v = row[j - 1] - SKIPW * words_in[j - 1]
-            if v > row[j]:
-                row[j] = v
-                brow[j] = (2, 0, 1)
-        score[i] = row
-        back[i] = brow
-    pairs = []
-    i, j = G, J
-    while i > 0:
-        kind, k, m = back[i, j]
-        if kind == 3:
-            s0, j0 = i - k, j - m
-            pairs.append((s0, k, j0, m, float(le[li[(s0, k)]] @ se[si[(j0, m)]])))
-            i, j = s0, j0
-        elif kind == 2:
-            j -= 1
+            y = x
+            while y < G and not done[y]:
+                y += 1
+            if y - x >= 8 and lines[y - 1]["s"] - lines[x]["s"] >= 30:
+                runs.append((x, y))
+            x = y
+        moved = {}
+        for x, y in runs:
+            before = phrases[done[x - 1][1] - 1]["e"] if x > 0 else 0.0
+            after = phrases[done[y][0]]["s"] if y < G else phrases[-1]["e"] + 5
+            now = float(np.median([lines[i]["p"] - lines[i]["s"] * ratio for i in range(x, y)]))
+            mask = np.zeros(n)
+            mask[int(max(0.0, lines[x]["s"] * ratio - 5) / FR):int((lines[y - 1]["e"] * ratio + 5) / FR)] = 1
+            b = np.where(subs_frames(ratio, [x <= i < y for i in range(G)]) > 0, 1.0, -1.0) * mask
+            c = np.fft.irfft(sp_f * np.conj(np.fft.rfft(b, N)), N)
+            lo = max(now - 900, before - 2 - lines[x]["s"] * ratio)
+            hi = min(now + 900, after + 2 - lines[y - 1]["s"] * ratio)
+            if hi <= lo:
+                continue
+            offs = np.arange(int(np.floor(lo / FR)), int(np.ceil(hi / FR)) + 1)
+            new = float(offs[int(np.argmax(c[offs % N]))] * FR)
+            if abs(new - now) > WIN:
+                for i in range(x, y):
+                    moved[i] = (lines[i]["p"], lines[i]["s"] * ratio + new)
+        if not moved:
+            break
+        for i, (_, p) in moved.items():
+            lines[i]["p"] = p
+        more = candidates(sorted(moved))
+        fresh = [key for key in span_keys if key not in si]
+        if fresh:
+            vecs = model.encode([span_keys[key] for key in fresh], batch_size=256, normalize_embeddings=True,
+                                convert_to_numpy=True, show_progress_bar=False)
+            si.update({key: len(se) + q for q, key in enumerate(fresh)})
+            se = np.concatenate([se, vecs.astype(se.dtype)])
+        kept = [c for c in cands if c[0] not in moved] + more
+        tried = solve(kept)
+        now_done = paired_lines(tried)
+        gained = sum(1 for i in moved if now_done[i])
+        if gained >= max(4, len(moved) // 4) and sum(map(bool, now_done)) >= sum(map(bool, done)):
+            pairs, cands = tried, kept
         else:
-            i -= 1
-    pairs.reverse()
+            for i, (p, _) in moved.items():
+                lines[i]["p"] = p
+            break
     progress("pairing", 0.8)
 
     # Times.
