@@ -465,13 +465,26 @@ def transcribe(audio, speech, models, language, torch):
     for i in range(0, len(chunks), B):
         batch = chunks[i:i + B]
         clips = [(audio[int(a * SR):int(b * SR)], SR) for a, b in batch]
+        # Room for every word of the longest clip: speech heard without a pause for over 30 s is one clip,
+        # and at 384 tokens its end was cut off. A clip that ends sooner is written down as before.
+        model.max_new_tokens = max(384, int(12 * max(b - a for a, b in batch)))
         results = model.transcribe(audio=clips, language=[language] * len(clips), return_time_stamps=True)
         for (a, b), r in zip(batch, results):
-            texts.append({"start": a, "end": b, "text": r.text})
+            texts.append({"start": a, "end": b, "text": r.text, "language": r.language})
             for it in (r.time_stamps or []):
                 words.append({"w": it.text, "s": round(a + it.start_time, 3), "e": round(a + it.end_time, 3)})
         progress("words", min(1.0, (i + B) / max(1, len(chunks))))
     return words, texts
+
+
+def heard_language(chunks):
+    """The language most words were written down in, for a sound track with no language tag."""
+    count = {}
+    for ch in chunks:
+        lang = (ch.get("language") or "").split(",")[0].strip()
+        if lang:
+            count[lang] = count.get(lang, 0) + len(ch["text"].split())
+    return max(count, key=count.get) if count else None
 
 
 def pair(lines, words, chunks, speech, models, torch, np):
@@ -984,6 +997,11 @@ def run(args, keep=False):
     else:
         LOADED.pop("asr", None)
     torch.cuda.empty_cache()
+    # A sound track with no language tag: the aligner times words only in its own languages, and in any
+    # other it would give every word a guess.
+    heard = heard_language(chunks) if not language else None
+    if heard and heard.lower() not in {name.lower() for name in TIMED}:
+        raise RuntimeError(f"Siphon can't yet time words spoken in {heard}.")
     out = pair(lines, words, chunks, speech, args.models, torch, np)
     LOADED.pop("meaning", None)
     if keep:
