@@ -1126,6 +1126,21 @@ fn audio_files_get_tags_and_cover_art_and_videos_are_left_alone() {
     assert!(!has(&video, "--embed-metadata") && !has(&video, "--embed-thumbnail"));
 }
 
+#[test]
+fn a_matroska_download_keeps_the_usual_millisecond_clock() {
+    let has_clock = |recipe: &Recipe| {
+        args::recipe_args(recipe)
+            .iter()
+            .any(|arg| arg == "Merger:-timestamp_scale 1000000")
+    };
+    let mut max = plan_for(&youtube_4k(), TargetId::Max);
+    assert!(!max.needs_ffmpeg_pass());
+    assert!(matches!(max.container, Container::Mkv | Container::Webm));
+    assert!(has_clock(&max));
+    max.container = Container::Mp4;
+    assert!(!has_clock(&max), "an MP4 has no such clock");
+}
+
 // ── Subtitles ───────────────────────────────────────────────────────────
 
 fn with_subtitles(

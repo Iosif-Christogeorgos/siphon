@@ -173,6 +173,12 @@ pub fn recipe_args(recipe: &Recipe) -> Vec<String> {
         let ext = recipe.container.ext();
         // Covers both shapes: two streams to merge, or one file to re-wrap.
         push(&["--merge-output-format", ext, "--remux-video", ext]);
+        if matches!(recipe.container, Container::Mkv | Container::Webm) {
+            let clock = crate::ffmpeg::MATROSKA_CLOCK.join(" ");
+            for postprocessor in ["Merger", "VideoRemuxer"] {
+                push(&["--postprocessor-args", &format!("{postprocessor}:{clock}")]);
+            }
+        }
         if matches!(recipe.container, Container::Mp4 | Container::Mov) {
             let mut flags = "-movflags +faststart".to_string();
             if recipe.video_codec() == Some(VideoCodec::Hevc) {

@@ -749,7 +749,7 @@ mod tests {
             Some((Path::new("subtitles.mks"), &recipe.tracks.subtitles)),
         ));
         assert!(
-            rewrap.contains("-copyts -i cut.mp4 -i subtitles.mks -map 0:v:0 -map 0:a? -c copy -map 1:s:0 -c:s:0 copy -map 1:s:1 -c:s:1 copy out.mkv"),
+            rewrap.contains("-copyts -i cut.mp4 -i subtitles.mks -map 0:v:0 -map 0:a? -c copy -map 1:s:0 -c:s:0 copy -map 1:s:1 -c:s:1 copy -timestamp_scale 1000000 out.mkv"),
             "{rewrap}"
         );
         let join = text(smart_cut::join_args(

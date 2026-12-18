@@ -46,6 +46,22 @@ pub enum Pass<'a> {
     },
 }
 
+/// Matroska's clock (`TimestampScale`): 1 ms, what nearly every MKV has and
+/// what TVs read subtitle times in. Unless told, FFmpeg's builds since late 2026
+/// pick one finer than a sample (10 µs beside 48 kHz sound), and a Samsung TV
+/// then showed none of a film's subtitles: read as milliseconds, every line came
+/// after the film's end (2026-12-18). Nothing is lost: a frame lasts about 40 ms.
+pub const MATROSKA_CLOCK: [&str; 2] = ["-timestamp_scale", "1000000"];
+
+/// [`MATROSKA_CLOCK`] for a file in `container` (WebM is Matroska too), else nothing.
+pub fn clock_args(container: Container) -> &'static [&'static str] {
+    if matches!(container, Container::Mkv | Container::Webm) {
+        &MATROSKA_CLOCK
+    } else {
+        &[]
+    }
+}
+
 /// [`convert_args_shifted`] for a part whose audio and video share a clock, without subtitles.
 #[cfg(test)]
 pub fn convert_args(recipe: &Recipe, input: &Path, output: &Path, pass: Pass) -> Vec<OsString> {
@@ -283,6 +299,7 @@ pub fn convert_args_shifted(
         // Put the index at the front so playback can start before the whole file is read.
         push(&["-movflags", "+faststart"]);
     }
+    push(clock_args(recipe.container));
     args.push(output.into());
     args
 }
@@ -488,6 +505,7 @@ pub fn rewrap_args(
     if matches!(container, Container::Mp4 | Container::Mov) {
         args.extend(["-movflags", "+faststart"].map(OsString::from));
     }
+    args.extend(clock_args(container).iter().map(OsString::from));
     args.push(output.into());
     args
 }
@@ -686,7 +704,7 @@ pub fn sound_args(recipe: &Recipe, input: &Path, output: &Path, cut: Option<(f64
         // The tag version Windows' own players read.
         Container::Mp3 => push(&["-id3v2_version", "3"]),
         Container::M4a => push(&["-movflags", "+faststart"]),
-        _ => {}
+        _ => push(clock_args(recipe.container)),
     }
     args.push(output.into());
     args
@@ -794,6 +812,7 @@ pub fn finalize_args(recipe: &Recipe, input: Recorded, output: &Path, chat: Opti
     if let Some(length) = recipe.duration.filter(|length| *length > 0.0) {
         push(&["-t", &format!("{length:.3}")]);
     }
+    push(clock_args(recipe.container));
     args.push(output.into());
     args
 }
@@ -943,6 +962,7 @@ pub fn join_parts_args(parts: &[std::path::PathBuf], output: &Path) -> Vec<OsStr
         args.extend(["-map".into(), format!("{index}").into()]);
     }
     args.extend(["-c", "copy", "-f", "matroska"].map(OsString::from));
+    args.extend(MATROSKA_CLOCK.map(OsString::from));
     args.push(output.into());
     args
 }

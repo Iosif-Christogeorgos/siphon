@@ -388,6 +388,9 @@ pub fn args(
             .map(OsString::from),
         );
     }
+    if muxer == Muxer::Matroska {
+        args.extend(crate::ffmpeg::MATROSKA_CLOCK.map(OsString::from));
+    }
     args.extend(["-f", muxer.name()].map(OsString::from));
     args.push(output.into());
     args
@@ -736,7 +739,7 @@ mod tests {
         assert!(joined.contains("-map 0:0 -map 0:1 -map 0:6 -map_chapters 1"));
         assert!(!joined.contains("0:7"));
         assert!(joined.contains(
-            "-attach Fonts/Comic.OTF -metadata:s:t:1 mimetype=font/otf -metadata:s:t:1 filename=Comic.OTF -f matroska out.mkv"
+            "-attach Fonts/Comic.OTF -metadata:s:t:1 mimetype=font/otf -metadata:s:t:1 filename=Comic.OTF -timestamp_scale 1000000 -f matroska out.mkv"
         ));
         // No chapters chosen: none.
         let none = TrackEdit {
